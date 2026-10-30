@@ -280,6 +280,25 @@ def pick_font(available: list[str] | tuple[str, ...], preferred: list[str]) -> s
     return preferred[-1]
 
 
+def transport_labels(smooth_fonts: bool) -> dict[str, str]:
+    """Button labels; plain text when Tk can't draw symbols (no Xft)"""
+    if smooth_fonts:
+        return {
+            "back": "❚◀",
+            "next": "▶❚",
+            "play": "▶  Play",
+            "pause": "❚❚  Pause",
+            "resume": "▶  Resume",
+        }
+    return {
+        "back": "|<",
+        "next": ">|",
+        "play": "Play",
+        "pause": "Pause",
+        "resume": "Resume",
+    }
+
+
 def has_text(text: str) -> bool:
     """Whether the reading pane holds something to read"""
     return bool(text.strip())

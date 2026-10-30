@@ -200,7 +200,8 @@ def restart_daemon(server_socket: socket.socket, player: TTSPlayer) -> None:
 def speak_thread(clipboard_data: str, player: TTSPlayer) -> None:
     """Player speak wrapper"""
     try:
-        player.speak(clipboard_data, console_mode=False)
+        if not player.speak(clipboard_data, console_mode=False):
+            print("Playback dropped, waiting for the next message")
     except Exception as e:
         print(f"Error in thread: {str(e)}")
 
@@ -445,7 +446,8 @@ def run_with_all(
         for voice in target_voices:
             player.change_voice(voice)
             console.print(f"[cyan]{voice} speaking:[/] {input_text[:30]}")
-            player.speak(sentences, console_mode=False)
+            if not player.speak(sentences, console_mode=False):
+                sys.exit(1)
     except KeyboardInterrupt:
         console.print("[bold yellow]Exiting...[/]")
         stop_and_wait(player)
@@ -469,11 +471,13 @@ def run_cli(
             with console.status(
                 f"[cyan]Speaking:[/] {input_text[:30]}...", spinner_style="cyan"
             ):
-                player.speak(sentences, console_mode=False)
+                played = player.speak(sentences, console_mode=False)
         except KeyboardInterrupt:
             console.print("[bold yellow]Exiting...[/]")
             stop_and_wait(player)
             sys.exit()
+        if not played:
+            sys.exit(1)
     elif not player.generate_audio_file(sentences, output_file=output_file):
         sys.exit(1)
 

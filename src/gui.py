@@ -1,4 +1,5 @@
 import os
+import platform
 import queue
 import signal
 import threading
@@ -33,6 +34,7 @@ from utils import (
     reading_padding,
     sentence_progress,
     split_text_to_sentences,
+    transport_labels,
 )
 
 # "Reading lamp" tokens, as (light, dark) pairs the way CustomTkinter takes them
@@ -149,6 +151,7 @@ class Gui:
         self.root.after(100, self.process_queue)
 
         families = tkfont.families(self.root)
+        self.labels = transport_labels(has_smooth_fonts(self.root))
         self.ui_font = pick_font(families, UI_FONTS)
         self.reading_font = tkfont.Font(
             root=self.root, family=pick_font(families, READING_FONTS), size=READING_SIZE
@@ -301,7 +304,7 @@ class Gui:
             self.current_thread.start()
             self.calculate_sentence_indices()
             self.update_progress(None)
-            self.play_button.configure(text="❚❚  Pause")
+            self.play_button.configure(text=self.labels["pause"])
             self.set_status("Reading…")
 
     def speak_thread(
@@ -311,6 +314,7 @@ class Gui:
         token: int,
     ) -> None:
         """Player speak wrapper"""
+        error = None
         try:
             if previous_thread is not None:
                 previous_thread.join()
@@ -318,20 +322,21 @@ class Gui:
             if token != self.play_token:
                 return
             self.queue.put(lambda: self.lock_text(True))
-            self.player.speak(text, console_mode=False, gui_highlight=self)
+            if not self.player.speak(text, console_mode=False, gui_highlight=self):
+                error = self.player.device_error
         except Exception as e:
             print(f"Error in thread: {str(e)}")
         finally:
-            self.queue.put((self.playback_finished, (token,)))
+            self.queue.put((self.playback_finished, (token, error)))
 
-    def playback_finished(self, token: int) -> None:
+    def playback_finished(self, token: int, error: str | None = None) -> None:
         """Unlock the text once the latest playback ends"""
         if token != self.play_token:
             return
         self.speech_paused = False
         self.lock_text(False)
-        self.play_button.configure(text="▶  Play")
-        self.set_status("Finished")
+        self.play_button.configure(text=self.labels["play"])
+        self.set_status(error or "Finished")
 
     def lock_text(self, locked: bool) -> None:
         """Make the text read-only while it is read aloud"""
@@ -347,14 +352,14 @@ class Gui:
         self.speech_paused = True
         self.lock_text(False)
         self.player.pause_playback()
-        self.play_button.configure(text="▶  Resume")
+        self.play_button.configure(text=self.labels["resume"])
         self.set_status("Paused")
 
     def resume_speech(self) -> None:
         """Resume speech"""
         self.lock_text(True)
         self.player.resume_playback()
-        self.play_button.configure(text="❚❚  Pause")
+        self.play_button.configure(text=self.labels["pause"])
         self.set_status("Reading…")
 
     def calculate_sentence_indices(self) -> None:
@@ -662,14 +667,16 @@ class Gui:
         controls = ctk.CTkFrame(bar, fg_color="transparent")
         controls.grid(row=0, column=1)
 
-        self.back_button = self.ghost_button(controls, "⏮", self.back_sentence, 44)
-        self.back_button.configure(font=self.font(18))
+        self.back_button = self.ghost_button(
+            controls, self.labels["back"], self.back_sentence, 52
+        )
+        self.back_button.configure(font=self.font(12))
         self.back_button.grid(row=0, column=0)
         Tooltip(self.back_button, "Back one sentence (←)", self.font(12))
 
         self.play_button = ctk.CTkButton(
             controls,
-            text="▶  Play",
+            text=self.labels["play"],
             command=self.toggle_playback,
             width=124,
             height=40,
@@ -683,8 +690,10 @@ class Gui:
         self.play_button.grid(row=0, column=1, padx=12)
         Tooltip(self.play_button, "Play or pause (Space)", self.font(12))
 
-        self.next_button = self.ghost_button(controls, "⏭", self.skip_sentence, 44)
-        self.next_button.configure(font=self.font(18))
+        self.next_button = self.ghost_button(
+            controls, self.labels["next"], self.skip_sentence, 52
+        )
+        self.next_button.configure(font=self.font(12))
         self.next_button.grid(row=0, column=2)
         Tooltip(self.next_button, "Next sentence (→)", self.font(12))
 
@@ -824,6 +833,16 @@ class Gui:
         if self.current_thread is not None and self.current_thread.is_alive():
             self.player.stop_playback()
             self.current_thread.join()
+
+
+def has_smooth_fonts(root) -> bool:
+    """Whether Tk renders with Xft; some builds (uv's Python) only have X core fonts"""
+    if platform.system() == "Windows":
+        return True
+    try:
+        return root.tk.call("::tk::pkgconfig", "get", "fontsystem") == "xft"
+    except tk.TclError:
+        return True
 
 
 def setup_signal_handler(root, app):

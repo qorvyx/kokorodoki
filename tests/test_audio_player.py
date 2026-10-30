@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import threading
 import types
@@ -6,7 +7,11 @@ import numpy as np
 import pytest
 
 import models
-from models import AudioPlayer, TTSPlayer
+from models import AudioDeviceError, AudioPlayer, TTSPlayer, probe_failure
+
+
+class FakePortAudioError(Exception):
+    pass
 
 
 class FakeStream:
@@ -46,11 +51,29 @@ def fake_sd(monkeypatch):
         sd.streams.append(stream)
         return stream
 
+    def query_devices(kind=None):
+        if sd.no_device:
+            raise FakePortAudioError("Error querying device -1")
+        return {"name": "fake"}
+
+    sd.no_device = False
+    sd.PortAudioError = FakePortAudioError
+    sd.query_devices = query_devices
     sd._initialize = _initialize
     sd._terminate = _terminate
     sd.OutputStream = output_stream
     monkeypatch.setitem(sys.modules, "sounddevice", sd)
     monkeypatch.setattr(models, "TERMINATE_PORTAUDIO_ON_IDLE", True)
+    monkeypatch.setattr(models, "PROBE_OUTPUT_DEVICE", True)
+    monkeypatch.setattr(models, "_device_checked", False)
+    sd.probes = []
+
+    def probe():
+        sd.probes.append(sd._initialized)
+        return sd.probe_reason
+
+    sd.probe_reason = None
+    monkeypatch.setattr(models, "probe_output_device", probe)
     monkeypatch.setattr(FakeStream, "fail_start", False)
     return sd
 
@@ -237,3 +260,196 @@ def test_language_change_reuses_the_loaded_model(monkeypatch):
     assert player.pipeline.model is model
     assert player.language == "b"
     assert player.voice.startswith("b")
+
+
+def test_probe_failure_reasons():
+    assert probe_failure(0, "") is None
+    assert probe_failure(-6, "ALSA lib conf.c: Cannot access file") == (
+        "audio system crashed with signal 6"
+    )
+    stderr = "Traceback...\nsounddevice.PortAudioError: Error querying device -1\n"
+    assert probe_failure(1, stderr) == (
+        "sounddevice.PortAudioError: Error querying device -1"
+    )
+    assert probe_failure(1, "  \n") == "probe exited with code 1"
+
+
+def test_probe_reports_a_crashed_child(monkeypatch):
+    def run(*args, **kwargs):
+        return subprocess.CompletedProcess(args, -11, "", "")
+
+    monkeypatch.setattr(models.subprocess, "run", run)
+    assert models.probe_output_device() == "audio system crashed with signal 11"
+
+
+def test_slow_probe_still_tries_to_play(monkeypatch):
+    def run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    monkeypatch.setattr(models.subprocess, "run", run)
+    assert models.probe_output_device() is None
+
+
+def test_failed_probe_never_initializes_portaudio(fake_sd):
+    player = AudioPlayer(24000, idle_delay=0.05)
+    fake_sd.probe_reason = "audio system crashed with signal 6"
+    with pytest.raises(AudioDeviceError, match="No audio output device found"):
+        player.play(np.zeros(10))
+    assert fake_sd._initialized == 0
+    assert fake_sd.streams == []
+    assert player.stream is None
+
+    # Sound came back, so the next clip plays
+    fake_sd.probe_reason = None
+    player.play(np.zeros(10))
+    assert fake_sd.streams[0].started
+    player.close()
+
+
+def test_probe_only_before_portaudio_starts(fake_sd):
+    player = AudioPlayer(24000, idle_delay=0.05)
+    player.play(np.zeros(10))
+    player.play(np.zeros(10))
+    assert fake_sd.probes == [0]
+    player.close()
+
+
+def test_no_output_device_is_reported(fake_sd):
+    player = AudioPlayer(24000, idle_delay=0.05)
+    fake_sd.no_device = True
+    with pytest.raises(AudioDeviceError, match="Error querying device -1"):
+        player.play(np.zeros(10))
+    assert fake_sd.streams == []
+    assert fake_sd._initialized == 0
+
+
+def test_stream_open_error_is_reported(fake_sd, monkeypatch):
+    def broken_stream(**kwargs):
+        raise FakePortAudioError("Device unavailable")
+
+    monkeypatch.setattr(fake_sd, "OutputStream", broken_stream)
+    player = AudioPlayer(24000, idle_delay=0.05)
+    with pytest.raises(AudioDeviceError, match="Device unavailable"):
+        player.play(np.zeros(10))
+    assert player.stream is None
+    assert fake_sd._initialized == 0
+
+
+def test_playback_without_device_stops_and_records_error(fake_sd):
+    player = make_tts_player()
+    fake_sd.no_device = True
+    player.audio_queue.put((0, np.zeros(10)))
+    player.audio_queue.put((1, np.zeros(10)))
+    result = {}
+    player.play_audio(result=result)
+    assert "No audio output device found" in result["error"]
+    assert player.stop_event.is_set()
+    assert player.audio_queue.empty()
+    assert player.audio_player._sessions == 0
+
+
+def test_probe_not_repeated_after_success(fake_sd):
+    player = AudioPlayer(24000, idle_delay=0.05)
+    player.play(np.zeros(10))
+    player.close()
+    assert fake_sd._initialized == 0
+    player.play(np.zeros(10))
+    assert fake_sd.probes == [0]
+    player.close()
+
+
+def test_probe_repeated_after_failure(fake_sd):
+    player = AudioPlayer(24000, idle_delay=0.05)
+    fake_sd.probe_reason = "audio system crashed with signal 6"
+    for _ in range(2):
+        with pytest.raises(AudioDeviceError):
+            player.play(np.zeros(10))
+    assert len(fake_sd.probes) == 2
+
+
+def test_probe_runs_in_its_own_session(monkeypatch):
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(models.subprocess, "run", run)
+    assert models.probe_output_device() is None
+    assert calls[0]["start_new_session"] is True
+
+
+def test_portaudio_init_error_is_reported(fake_sd):
+    def broken_initialize():
+        raise FakePortAudioError("Error initializing PortAudio")
+
+    fake_sd._initialize = broken_initialize
+    player = AudioPlayer(24000, idle_delay=0.05)
+    with pytest.raises(AudioDeviceError, match="Error initializing PortAudio"):
+        player.play(np.zeros(10))
+    assert player.stream is None
+    assert fake_sd._initialized == 0
+
+
+def test_sounddevice_import_error_is_reported(monkeypatch):
+    monkeypatch.setattr(models, "PROBE_OUTPUT_DEVICE", False)
+    # A None entry makes the import fail; use a real error type instead
+    monkeypatch.delitem(sys.modules, "sounddevice", raising=False)
+    real_import = __import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "sounddevice":
+            raise FakePortAudioError("Error initializing PortAudio")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", fake_import)
+    player = AudioPlayer(24000, idle_delay=0.05)
+    with pytest.raises(AudioDeviceError, match="Error initializing PortAudio"):
+        player.play(np.zeros(10))
+
+
+class FakePipeline:
+    def __call__(self, sentence, **kwargs):
+        audio = types.SimpleNamespace(numpy=lambda: np.ones(10, dtype=np.float32))
+        yield types.SimpleNamespace(audio=audio, graphemes=sentence)
+
+
+def test_playback_error_stops_generation(fake_sd, monkeypatch):
+    def broken_stream(**kwargs):
+        raise ValueError("bad clip")
+
+    monkeypatch.setattr(fake_sd, "OutputStream", broken_stream)
+    monkeypatch.setattr(models.librosa.effects, "trim", lambda audio, **kw: (audio, 0))
+    player = make_tts_player()
+    player.pipeline = FakePipeline()
+    assert not player.speak(["One.", "Two.", "Three."], console_mode=False)
+    assert player.device_error == "Playback error: bad clip"
+    assert player.stop_event.is_set()
+    assert player.audio_queue.empty()
+
+
+def test_overlapping_old_playback_does_not_fail_new_speak(fake_sd, monkeypatch):
+    monkeypatch.setattr(models.librosa.effects, "trim", lambda audio, **kw: (audio, 0))
+    player = make_tts_player()
+    player.pipeline = FakePipeline()
+    player.audio_player = AudioPlayer(24000, idle_delay=0.05)
+    old_result = {"error": None}
+
+    def play(audio, blocking=False):
+        if threading.current_thread().name == "old":
+            raise AudioDeviceError("No audio output device found (gone)")
+        # An older playback fails while this one plays
+        player._threads[0].join()
+        with player.audio_queue.mutex:
+            player.audio_queue.queue.clear()
+        player.audio_queue.put((0, audio))
+        old = threading.Thread(
+            target=player.play_audio, kwargs={"result": old_result}, name="old"
+        )
+        old.start()
+        old.join()
+
+    player.audio_player.play = play
+    assert player.speak(["One."], console_mode=False)
+    assert player.device_error is None
+    assert "gone" in old_result["error"]

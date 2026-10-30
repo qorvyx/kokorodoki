@@ -132,6 +132,9 @@ sudo apt update && sudo apt install -y \
   portaudio19-dev espeak wl-clipboard
 ```
 
+**Debian 13:** there are no `python3.12*` packages, so install the rest (`portaudio19-dev espeak python3-tk wl-clipboard`) and uv will download Python 3.12 itself.
+That Python's Tk has no font smoothing, so the GUI uses plain fonts. For the polished GUI, use the Docker GUI service or a distro with Python 3.12 (Ubuntu 24.04, Fedora).
+
 **For Fedora/RHEL/CentOS systems:**
 
 ```bash

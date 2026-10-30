@@ -8,7 +8,8 @@ echo "Starting..."
 echo "TTY: $(tty)"
 
 if [ "$SKIP_STARTUP_MSG" != "1" ]; then
-    "${KOKORODOKI[@]}" -t "Starting..."
+    # Without sound this fails; keep going so the error shows and the service starts
+    "${KOKORODOKI[@]}" -t "Starting..." || true
 fi
 
 exec "${KOKORODOKI[@]}" "$@"

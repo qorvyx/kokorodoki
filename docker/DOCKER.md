@@ -66,6 +66,15 @@ Depending on whether you applied the NVML fix mentioned above:
   chmod +x run.sh
   ```
 
+The compose files set `security_opt: label=disable` because SELinux (Fedora) otherwise blocks the container from the host's sound and display sockets.
+
+Docker creates root-owned directories in place of missing mounted files. On hosts without `/etc/asound.conf` (Debian, Ubuntu), create it before the first run:
+```bash
+sudo touch /etc/asound.conf
+```
+If a run already made it a directory, remove it first with `sudo rmdir /etc/asound.conf`.
+Sound also needs PulseAudio or PipeWire's `pipewire-pulse` running (`ls $XDG_RUNTIME_DIR/pulse/native`), and a host with no `/dev/snd` (a server or VM) can't start these services.
+
 ## Running the Application
 
 ### Console Mode

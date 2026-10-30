@@ -1,5 +1,6 @@
 import platform
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -57,6 +58,8 @@ class TTSPlayer:
         self._threads: list[threading.Thread] = []
         self.ctrlc = not ctrlc
         self.print_complete = True
+        # Why the last speak() failed, None if it played
+        self.device_error: str | None = None
 
     def change_language(self, new_lang: str, device: str | None) -> bool:
         """Change the language and reinitialize the pipeline."""
@@ -300,8 +303,10 @@ class TTSPlayer:
             f"Unsupported chunk shape: {chunk.shape}. Expected 1D (mono) or 2D (stereo)."
         )
 
-    def play_audio(self, gui_highlight=None) -> None:
-        """Play audio chunks from the queue."""
+    def play_audio(self, gui_highlight=None, result=None) -> None:
+        """Play audio chunks from the queue, a failure is put in result["error"]"""
+        if result is None:
+            result = {}
         if self.audio_player is None:
             self.audio_player = AudioPlayer(SAMPLE_RATE)
         self.audio_player.acquire()
@@ -365,8 +370,17 @@ class TTSPlayer:
             if self.print_complete is True and not self.stop_event.is_set():
                 console.print("[green]Playback complete.[/]\n")
         except Exception as e:
-            console.print(f"[bold red]Playback error:[/] {e}")
+            if isinstance(e, AudioDeviceError):
+                result["error"] = str(e)
+                console.print(f"[bold red]Error:[/] {e}")
+            else:
+                result["error"] = f"Playback error: {e}"
+                console.print(f"[bold red]Playback error:[/] {e}")
+            # Nothing more will be played, so stop generating the rest
+            self.stop_playback(False)
             self.audio_player.stop()
+            if gui_highlight is not None:
+                gui_highlight.queue.put(gui_highlight.remove_highlight)
         finally:
             self.audio_player.release()
 
@@ -409,10 +423,11 @@ class TTSPlayer:
         if self.audio_player is not None:
             self.audio_player.resume()
 
-    def speak(self, text: str | list, console_mode=True, gui_highlight=None) -> None:
-        """Start TTS generation and playback in separate threads."""
+    def speak(self, text: str | list, console_mode=True, gui_highlight=None) -> bool:
+        """Start TTS generation and playback, False if the playback failed."""
 
         self.stop_event.clear()
+        self.device_error = None
 
         # New text always starts unpaused
         self.resume_playback()
@@ -424,8 +439,10 @@ class TTSPlayer:
         gen_thread = threading.Thread(
             target=self.generate_audio, args=(text,), daemon=True
         )
+        # Per call, so an older playback that is still ending can't change it
+        result = {"error": None}
         play_thread = threading.Thread(
-            target=self.play_audio, args=(gui_highlight,), daemon=True
+            target=self.play_audio, args=(gui_highlight, result), daemon=True
         )
         self._threads = [gen_thread, play_thread]
 
@@ -456,6 +473,8 @@ class TTSPlayer:
                 play_thread.join()
                 sys.exit()
         release_memory()
+        self.device_error = result["error"]
+        return self.device_error is None
 
 
 # Seconds to keep the output device open after playback ends, so back-to-back
@@ -466,6 +485,60 @@ IDLE_CLOSE_DELAY = 2.0
 # alive. On Windows, PortAudio's WASAPI backend ties COM setup to the thread
 # that initialized it, so there only the stream is closed.
 TERMINATE_PORTAUDIO_ON_IDLE = platform.system() != "Windows"
+
+
+NO_OUTPUT_DEVICE = "No audio output device found"
+
+# PortAudio can abort or segfault while initializing when ALSA is broken (for
+# example an unreadable alsa.conf in a container), which no try/except catches.
+# On Linux a child process initializes it first, so a crash only kills the child.
+PROBE_OUTPUT_DEVICE = platform.system() != "Windows"
+PROBE_TIMEOUT = 15
+_PROBE_CODE = "import sounddevice as sd; sd.query_devices(kind='output')"
+# Set once PortAudio worked in this process; the probe isn't needed after that
+_device_checked = False
+
+
+class AudioDeviceError(RuntimeError):
+    """No audio output device can be opened or used"""
+
+
+def probe_failure(returncode: int, stderr: str) -> str | None:
+    """Why the device probe failed, None if it found an output device"""
+    if returncode == 0:
+        return None
+    if returncode < 0:
+        return f"audio system crashed with signal {-returncode}"
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    return lines[-1] if lines else f"probe exited with code {returncode}"
+
+
+def probe_output_device() -> str | None:
+    """Check for an output device in a child process, return why there is none"""
+    if not sys.executable:
+        return None
+    try:
+        result = subprocess.run(
+            [sys.executable, "-P", "-c", _PROBE_CODE],
+            capture_output=True,
+            text=True,
+            timeout=PROBE_TIMEOUT,
+            # Out of the terminal's process group, so Ctrl+C doesn't reach it
+            start_new_session=True,
+        )
+    except subprocess.TimeoutExpired:
+        # Slow (e.g. a busy machine), not broken: try in this process
+        return None
+    except OSError:
+        # Can't start a child; fall back to initializing in this process
+        return None
+    return probe_failure(result.returncode, result.stderr)
+
+
+def _portaudio_ready() -> bool:
+    """Whether PortAudio is already initialized in this process"""
+    sd = sys.modules.get("sounddevice")
+    return sd is not None and getattr(sd, "_initialized", 0) > 0
 
 
 def _portaudio_initialize(sd) -> None:
@@ -507,22 +580,47 @@ class AudioPlayer:
         self._idle_timer = None
         self._idle_token = 0
 
+    def _probe(self) -> None:
+        """Probe for an output device until PortAudio has worked once (no lock held)"""
+        if not PROBE_OUTPUT_DEVICE or _device_checked:
+            return
+        if self.stream is not None or _portaudio_ready():
+            return
+        # Two threads may probe at once; each only runs its own child
+        reason = probe_output_device()
+        if reason is not None:
+            raise AudioDeviceError(f"{NO_OUTPUT_DEVICE} ({reason})")
+
     def _open_stream(self) -> None:
         """Initialize PortAudio and start the stream if needed (stream_lock held)."""
+        global _device_checked
         if self.stream is not None:
             return
-        import sounddevice as sd
+        try:
+            import sounddevice as sd
+        except ImportError:
+            raise
+        except Exception as e:
+            # OSError without the library, PortAudioError if it fails to start
+            raise AudioDeviceError(f"{NO_OUTPUT_DEVICE} ({e})") from e
 
-        _portaudio_initialize(sd)
         stream = None
         try:
-            stream = sd.OutputStream(
-                samplerate=self.samplerate,
-                channels=2,
-                callback=self._callback,
-                finished_callback=self._finished_callback,
-            )
-            stream.start()
+            try:
+                _portaudio_initialize(sd)
+                sd.query_devices(kind="output")
+            except sd.PortAudioError as e:
+                raise AudioDeviceError(f"{NO_OUTPUT_DEVICE} ({e})") from e
+            try:
+                stream = sd.OutputStream(
+                    samplerate=self.samplerate,
+                    channels=2,
+                    callback=self._callback,
+                    finished_callback=self._finished_callback,
+                )
+                stream.start()
+            except sd.PortAudioError as e:
+                raise AudioDeviceError(f"Can't open the audio output ({e})") from e
         except Exception:
             if stream is not None:
                 stream.close()
@@ -530,6 +628,7 @@ class AudioPlayer:
                 _portaudio_terminate(sd)
             raise
         self.stream = stream
+        _device_checked = True
 
     def _close_stream(self) -> None:
         """Close the stream and shut PortAudio down (stream_lock held)."""
@@ -621,6 +720,7 @@ class AudioPlayer:
 
     def play(self, audio, blocking=False) -> None:
         """Start playback of a single audio clip"""
+        self._probe()
         with self.stream_lock:
             self._cancel_idle_close()
             self._open_stream()

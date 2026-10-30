@@ -1,0 +1,11 @@
+# Keep the host venv, caches and local files out of the image
+.venv
+.git
+.claude
+mds
+**/__pycache__
+.pytest_cache
+.ruff_cache
+.kokorodoki_history
+docker/input
+docker/output

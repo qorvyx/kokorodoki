@@ -6,6 +6,7 @@ from utils import (
     pick_font,
     reading_padding,
     sentence_progress,
+    transport_labels,
 )
 
 
@@ -72,3 +73,9 @@ def test_format_speed():
 def test_reading_padding_centres_the_measure():
     assert reading_padding(1000, 600, 28) == 200
     assert reading_padding(500, 600, 28) == 28
+
+
+def test_transport_labels_fall_back_to_plain_text():
+    plain = transport_labels(False)
+    assert all(label.isascii() for label in plain.values())
+    assert transport_labels(True)["pause"] != plain["pause"]

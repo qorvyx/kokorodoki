@@ -17,3 +17,5 @@ pyopenjtalk==0.4.1
 pypinyin==0.55.0
 unidic-lite==1.0.8
 PyAutoGUI==0.9.54
+torch==2.10.0
+torchvision==0.25.0

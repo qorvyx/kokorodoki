@@ -3,6 +3,9 @@ x-kdoki-base: &kdoki-base
     context: ..
     dockerfile:  docker/Dockerfile
   runtime: nvidia
+  # SELinux hosts (Fedora) block the sound and display sockets otherwise
+  security_opt:
+    - label=disable
   deploy:
     resources:
       reservations:
@@ -37,10 +40,15 @@ services:
 
   kdoki_gui:
     <<: *kdoki-base
+    # These lists replace the base ones, so repeat the sound entries.
     volumes:
+      - /etc/asound.conf:/etc/asound.conf:ro
+      - /usr/share/alsa:/usr/share/alsa:ro
+      - ${XDG_RUNTIME_DIR}/pulse/native:${XDG_RUNTIME_DIR}/pulse/native
       - /tmp/.X11-unix:/tmp/.X11-unix
       - ${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}:${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}
     environment:
+      - PULSE_SERVER=unix:${XDG_RUNTIME_DIR}/pulse/native
       - DISPLAY=${DISPLAY}
       - WAYLAND_DISPLAY=${WAYLAND_DISPLAY}
       - XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}
