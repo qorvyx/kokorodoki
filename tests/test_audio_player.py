@@ -7,7 +7,13 @@ import numpy as np
 import pytest
 
 import models
-from models import AudioDeviceError, AudioPlayer, TTSPlayer, probe_failure
+from models import (
+    AudioDeviceError,
+    AudioPlayer,
+    TTSPlayer,
+    preroll_frames,
+    probe_failure,
+)
 
 
 class FakePortAudioError(Exception):
@@ -66,6 +72,7 @@ def fake_sd(monkeypatch):
     monkeypatch.setattr(models, "TERMINATE_PORTAUDIO_ON_IDLE", True)
     monkeypatch.setattr(models, "PROBE_OUTPUT_DEVICE", True)
     monkeypatch.setattr(models, "_device_checked", False)
+    monkeypatch.setattr(models, "STREAM_PREROLL", 0)
     sd.probes = []
 
     def probe():
@@ -196,8 +203,52 @@ def test_blocking_play_returns_when_clip_ends(fake_sd):
     player.close()
 
 
+def test_preroll_frames():
+    assert preroll_frames(0.5, 0.0, 24000) == 12000
+    assert preroll_frames(0.5, 0.2, 24000) == 7200
+    assert preroll_frames(0.5, 0.7, 24000) == 0
+    assert preroll_frames(0, 0.0, 24000) == 0
+
+
+def test_first_clip_of_new_stream_gets_preroll(fake_sd, monkeypatch):
+    monkeypatch.setattr(models, "STREAM_PREROLL", 1.0)
+    player = AudioPlayer(1000, idle_delay=0.05)
+    player.acquire()
+    player.play(np.ones(4))
+    assert 904 < len(player.current_audio) <= 1004
+    assert not player.current_audio[:-4].any()
+    assert player.current_audio[-4:].all()
+    # Only the first clip of a stream is padded
+    player.play(np.ones(4))
+    assert len(player.current_audio) == 4
+    player.stop()
+    player.release()
+    assert wait_for(lambda: player.stream is None)
+
+
+def test_preroll_counts_time_the_stream_was_open(fake_sd, monkeypatch):
+    monkeypatch.setattr(models, "STREAM_PREROLL", 0.05)
+    player = AudioPlayer(1000, idle_delay=0.05)
+    player.acquire()
+    player.open()
+    assert player.stream is fake_sd.streams[0]
+    threading.Event().wait(0.1)
+    player.play(np.ones(4))
+    assert len(player.current_audio) == 4
+    assert len(fake_sd.streams) == 1
+    player.close()
+
+
 def make_tts_player():
     return TTSPlayer(None, "a", "af_heart", 1.0, False)
+
+
+def test_playback_opens_device_before_first_clip(fake_sd):
+    player = make_tts_player()
+    player.audio_queue.put(None)
+    player.play_audio(result={})
+    assert fake_sd.streams[0].started
+    player.audio_player.close()
 
 
 def test_pause_and_resume_before_first_playback():

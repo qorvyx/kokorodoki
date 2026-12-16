@@ -311,6 +311,7 @@ class TTSPlayer:
             self.audio_player = AudioPlayer(SAMPLE_RATE)
         self.audio_player.acquire()
         try:
+            self.audio_player.open()
             audio_chunks = []
             audio_size = 0
             self.back_number = 0
@@ -486,6 +487,15 @@ IDLE_CLOSE_DELAY = 2.0
 # that initialized it, so there only the stream is closed.
 TERMINATE_PORTAUDIO_ON_IDLE = platform.system() != "Windows"
 
+# Seconds of silence a new stream plays before the first clip. A suspended
+# sink (PipeWire, Bluetooth) drops what it gets while it wakes up.
+STREAM_PREROLL = 0.5
+
+
+def preroll_frames(preroll: float, elapsed: float, samplerate: int) -> int:
+    """Silent frames still owed before the first clip of a new stream"""
+    return max(0, round((preroll - elapsed) * samplerate))
+
 
 NO_OUTPUT_DEVICE = "No audio output device found"
 
@@ -579,6 +589,8 @@ class AudioPlayer:
         self._sessions = 0
         self._idle_timer = None
         self._idle_token = 0
+        # Start time of a new stream that has not played a clip yet
+        self._opened_at = None
 
     def _probe(self) -> None:
         """Probe for an output device until PortAudio has worked once (no lock held)"""
@@ -628,6 +640,7 @@ class AudioPlayer:
                 _portaudio_terminate(sd)
             raise
         self.stream = stream
+        self._opened_at = time.monotonic()
         _device_checked = True
 
     def _close_stream(self) -> None:
@@ -718,12 +731,29 @@ class AudioPlayer:
         """Called when stream is stopped"""
         self.event.set()
 
+    def open(self) -> None:
+        """Open the device early, so the sink wakes up while audio is generated"""
+        self._probe()
+        with self.stream_lock:
+            self._cancel_idle_close()
+            self._open_stream()
+
     def play(self, audio, blocking=False) -> None:
         """Start playback of a single audio clip"""
         self._probe()
         with self.stream_lock:
             self._cancel_idle_close()
             self._open_stream()
+            if self._opened_at is not None:
+                pad = preroll_frames(
+                    STREAM_PREROLL,
+                    time.monotonic() - self._opened_at,
+                    self.samplerate,
+                )
+                self._opened_at = None
+                if pad:
+                    silence = np.zeros((pad, *audio.shape[1:]), dtype=audio.dtype)
+                    audio = np.concatenate([silence, audio])
             # self.playing is left as is, so a pause also holds the next clip
             with self.lock:
                 self.event.clear()
