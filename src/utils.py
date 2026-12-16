@@ -1,34 +1,134 @@
 import ctypes
+import errno
 import gc
+import io
 import os
 import platform
+import queue
 import re
 import socket
 import threading
+import time
 from dataclasses import dataclass
 
 if platform.system() == "Windows":
-    import pyreadline3 as readline
+    try:
+        import pyreadline3 as readline
+    except ImportError:
+        # Only !clear_history needs it on Windows
+        readline = None
 else:
     import readline
 
-from nltk import sent_tokenize
 from rich import box
 from rich.table import Table
 
-from config import COMMANDS, HISTORY_FILE, HISTORY_LIMIT, IMAGE_EXTENSIONS, console
+from config import (
+    CLIENT_DEADLINE,
+    COMMANDS,
+    HISTORY_FILE,
+    HISTORY_LIMIT,
+    IMAGE_EXTENSIONS,
+    MAX_IMAGE_BYTES,
+    MAX_IMAGE_PIXELS,
+    MAX_TEXT_BYTES,
+    console,
+)
 
 
-def read_client_message(conn: socket.socket, timeout: float) -> bytes | None:
-    """Read one daemon message until the client closes; None if it goes silent"""
-    conn.settimeout(timeout)
+class MessageTooLarge(Exception):
+    """A client message passed its size limit"""
+
+
+def message_limit(head: bytes) -> int:
+    """Return the size limit in bytes of a message starting with head"""
+    return MAX_IMAGE_BYTES if head.startswith(b"IMAGE:") else MAX_TEXT_BYTES
+
+
+def read_client_message(
+    conn: socket.socket, timeout: float, deadline: float = CLIENT_DEADLINE
+) -> bytes | None:
+    """Read one message until the client closes; None if it is silent or too slow
+
+    Raises MessageTooLarge once the message passes its size limit
+    """
+    end = time.monotonic() + deadline
     chunks = []
+    size = 0
+    head = b""
     try:
-        while chunk := conn.recv(4096):
+        while True:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return None
+            conn.settimeout(min(timeout, remaining))
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            if len(head) < 6:
+                head = (head + chunk)[:6]
+            size += len(chunk)
+            limit = message_limit(head)
+            if size > limit:
+                raise MessageTooLarge(f"over {limit} bytes")
             chunks.append(chunk)
     except TimeoutError:
         return None
     return b"".join(chunks)
+
+
+def check_image(data: bytes, max_pixels: int = MAX_IMAGE_PIXELS) -> str | None:
+    """Why an image can't be read safely, None if it can be OCR'd"""
+    from PIL import Image
+
+    try:
+        # Only the header is read here, not the pixels
+        with Image.open(io.BytesIO(data)) as image:
+            width, height = image.size
+    except Exception as e:
+        return f"unreadable image ({e})"
+    if width * height > max_pixels:
+        return f"{width}x{height} image is above {max_pixels} pixels"
+    return None
+
+
+# accept() errors meaning the listening socket itself is unusable; any other
+# error is about one connection or a passing shortage (errno values, then
+# Windows WSAEBADF, WSAEINVAL and WSAENOTSOCK)
+FATAL_ACCEPT_ERRORS = {
+    errno.EBADF,
+    errno.EINVAL,
+    errno.ENOTSOCK,
+    10009,
+    10022,
+    10038,
+}
+
+
+def is_transient_accept_error(e: OSError) -> bool:
+    """Whether the daemon can keep accepting after this accept() error"""
+    return e.errno not in FATAL_ACCEPT_ERRORS
+
+
+# Lets put_if_room check and put as one step
+_put_if_room_lock = threading.Lock()
+
+
+def put_if_room(messages: queue.Queue, item, limit: int) -> bool:
+    """Put item unless messages holds limit items already; False if dropped"""
+    # Only these puts are bounded, so other items can never be lost or wait
+    with _put_if_room_lock:
+        if messages.qsize() >= limit:
+            return False
+        messages.put(item)
+        return True
+
+
+def is_address_in_use(e: BaseException) -> bool:
+    """Whether a bind failed because the port is taken (Linux or Windows)"""
+    return isinstance(e, OSError) and (
+        e.errno in (errno.EADDRINUSE, 10048) or getattr(e, "winerror", None) == 10048
+    )
 
 
 def is_client_message(data: bytes) -> bool:
@@ -47,6 +147,26 @@ def is_command_message(data: bytes) -> bool:
     if data.startswith((b"TEXT:", b"IMAGE:")):
         return False
     return data.decode(errors="replace").startswith("!")
+
+
+def is_spoken_text(data: bytes) -> bool:
+    """Whether data is text read aloud now, which outdates any image being read"""
+    return not data.startswith(b"IMAGE:") and not is_command_message(data)
+
+
+def run_command_lines(text: str, handle) -> None:
+    """Run handle(cmd, arg) for each command line; one failing doesn't stop the rest"""
+    for line in text.splitlines():
+        parts = line.split(maxsplit=1)
+        if not parts:
+            continue
+        cmd = parts[0].lower()
+        arg = parts[1] if len(parts) > 1 else ""
+        print(f"Received {line.strip()}")
+        try:
+            handle(cmd, arg)
+        except Exception as e:
+            print(f"Error running {line.strip()}: {e}")
 
 
 def get_language_map() -> dict[str, str]:
@@ -97,28 +217,121 @@ class OcrReader:
         self.languages = get_easyocr_languages(language_code)
         self._loaded: list[str] | None = None
         self._reader = None
+        # Held only briefly, so set_language never waits for a load
         self._lock = threading.Lock()
+        # One load at a time, so two readers are never built at once
+        self._load_lock = threading.Lock()
+        # One read at a time, so two images don't double the memory used
+        self._read_lock = threading.Lock()
 
     def set_language(self, language_code: str) -> None:
         """Use a new language, loaded on the next read"""
+        languages = get_easyocr_languages(language_code)
         with self._lock:
-            self.languages = get_easyocr_languages(language_code)
+            self.languages = languages
 
     def load(self):
         """Load the reader if needed and return it"""
-        with self._lock:
-            if ocr_needs_load(self._loaded, self.languages):
-                import easyocr
-
+        with self._load_lock:
+            with self._lock:
+                wanted = self.languages
+                if not ocr_needs_load(self._loaded, wanted):
+                    return self._reader
                 # Drop the old reader first, so two are never held at once
                 self._reader = self._loaded = None
-                self._reader = easyocr.Reader(self.languages)
-                self._loaded = self.languages
-            return self._reader
+            import easyocr
+
+            # Built outside the short lock; if the language changed meanwhile,
+            # the next read rebuilds it
+            reader = easyocr.Reader(wanted)
+            with self._lock:
+                self._reader = reader
+                self._loaded = wanted
+            return reader
 
     def readtext(self, image) -> list:
         """Read text from an image path or bytes"""
-        return self.load().readtext(image)
+        with self._read_lock:
+            return self.load().readtext(image)
+
+
+@dataclass(frozen=True)
+class OcrResult:
+    """Text an OCR job found, tagged with the generation it started in"""
+
+    generation: int
+    text: str
+
+
+class OcrJob:
+    """The OCR jobs of the daemon: one running, and the newest image waiting
+
+    A new image, stop, exit and newer text bump the generation, so a result
+    that comes back afterwards is dropped instead of cutting into newer input.
+    """
+
+    def __init__(self):
+        self.generation = 0
+        self.thread: threading.Thread | None = None
+        # (generation, target, args) of the image read once the running job ends
+        self.pending: tuple | None = None
+        self._lock = threading.Lock()
+
+    def busy(self) -> bool:
+        """Whether a job is running or waiting"""
+        with self._lock:
+            return self.thread is not None or self.pending is not None
+
+    def submit(self, target, *args) -> None:
+        """Run target(generation, *args) now, or once the running job ends
+
+        The running job's result becomes outdated and an image still waiting
+        is replaced, so the newest image always wins.
+        """
+        with self._lock:
+            self.generation += 1
+            job = (self.generation, target, args)
+            if self.thread is None:
+                self._start(job)
+            else:
+                self.pending = job
+
+    def cancel(self) -> None:
+        """Make the running job's result outdated and drop the waiting one"""
+        with self._lock:
+            self.generation += 1
+            self.pending = None
+
+    def is_current(self, result: OcrResult) -> bool:
+        """Whether nothing newer came since the job of result started"""
+        return result.generation == self.generation
+
+    def _start(self, job: tuple) -> None:
+        """Start a job in a thread; called with the lock held"""
+        thread = threading.Thread(target=self._run, args=(job,), daemon=True)
+        self.thread = thread
+        try:
+            thread.start()
+        except RuntimeError:
+            self.thread = None
+            raise
+
+    def _run(self, job: tuple) -> None:
+        """Run a job, then the one waiting, if any"""
+        generation, target, args = job
+        try:
+            target(generation, *args)
+        except Exception as e:
+            print(f"Error reading image: {e}")
+        finally:
+            with self._lock:
+                job, self.pending = self.pending, None
+                self.thread = None
+                if job is not None:
+                    try:
+                        self._start(job)
+                    except RuntimeError as e:
+                        print(f"Dropped image: {e}")
 
 
 def parse_rss_mb(status: str) -> float | None:
@@ -490,7 +703,8 @@ def display_help() -> None:
 
 
 def clear_history() -> None:
-    readline.clear_history()
+    if readline is not None:
+        readline.clear_history()
     if platform.system() != "Windows":
         try:
             readline.write_history_file(HISTORY_FILE)
@@ -605,27 +819,6 @@ def split_long_sentence(sentence: str, max_len=350, min_len=50) -> list[str]:
     return [chunk for chunk in chunks if chunk]
 
 
-def merge_short_sentences(sentences: list[str], min_len=50, max_len=300) -> list[str]:
-    """Merge those shorter than min_len with the next sentence"""
-    if not sentences:
-        return []
-
-    result = []
-    current_sentence = sentences[0]
-
-    for i in range(1, len(sentences)):
-        if len(current_sentence) < min_len and len(sentences[i]) < max_len:
-            current_sentence += sentences[i]
-        else:
-            result.append(current_sentence)
-            current_sentence = sentences[i]
-
-    if current_sentence:
-        result.append(current_sentence)
-
-    return result
-
-
 # Sentence ends that nltk's punkt models don't know (Japanese, Mandarin, Hindi).
 NON_LATIN_SENTENCE_END = re.compile(r"(?<=[。！？।॥])")
 
@@ -638,6 +831,9 @@ MAX_SENTENCE_LEN_NO_SPACES = 100
 
 def split_text_to_sentences(text: str, language: str) -> list[str]:
     """Tokenize text into sentences"""
+    # Imported here, so the client doesn't load nltk
+    from nltk import sent_tokenize
+
     sentences = [
         part.strip()
         for sentence in sent_tokenize(text, language=language)
@@ -653,7 +849,6 @@ def split_text_to_sentences(text: str, language: str) -> list[str]:
         else:
             new_sentences.extend([sentence])
 
-    # new_sentences = merge_short_sentences(new_sentences, min_len=50, max_len=300)
     return new_sentences
 
 

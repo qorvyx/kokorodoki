@@ -103,13 +103,15 @@ docker compose build kdoki_gui
 ```bash
 python3 -m venv mvenv
 source mvenv/bin/activate
-pip install rich nltk
+pip install rich
 
 docker compose build kdoki_daemon
 ./run.sh kdoki_daemon
 ```
 
-You can send clipboard content to the daemon using `src/client.py` (port `6155`):
+You can send clipboard content to the daemon using `src/client.py` (port `6155`).
+The port is published on `127.0.0.1` only: the daemon has no authentication, so it
+must not be reachable from the network.
 
 Example:
 

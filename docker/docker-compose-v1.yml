@@ -30,7 +30,8 @@ services:
   kdoki_daemon:
     <<: *kdoki-base
     ports:
-      - "6155:5600"
+      # Only this machine can reach the daemon, which has no auth
+      - "127.0.0.1:6155:5600"
     environment:
       - PULSE_SERVER=unix:${XDG_RUNTIME_DIR}/pulse/native
       - XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}
@@ -65,4 +66,3 @@ services:
     environment:
       - INPUT_FILE=${INPUT_FILE}
       - OUTPUT_FILE=${OUTPUT_FILE}
-      - SKIP_STARTUP_MSG=1 

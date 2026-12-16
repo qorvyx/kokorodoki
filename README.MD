@@ -538,7 +538,7 @@ Bug reports and feature requests are welcome on GitHub Issues.
 
 
 ## 📜 License
-This project is licensed under the [GNU General Public License v3.0 (GPLv3)](LICENSE).
+This project is licensed under the [GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE).
 
-You are free to use, modify, and distribute this software under the terms of the GPLv3.
+You are free to use, modify, and distribute this software under the terms of the GPL, version 3 or (at your option) any later version.
 

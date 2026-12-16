@@ -1,4 +1,5 @@
 import sys
+import threading
 import types
 
 import utils
@@ -115,6 +116,35 @@ def test_ocr_reader_retries_after_failed_load(monkeypatch):
     assert reader._reader is None
     assert utils.ocr_needs_load(reader._loaded, reader.languages)
     assert built == [["en"]]
+
+
+def test_ocr_set_language_does_not_wait_for_a_load(monkeypatch):
+    built = fake_easyocr(monkeypatch)
+    loading = threading.Event()
+    release = threading.Event()
+    real_reader = sys.modules["easyocr"].Reader
+
+    def slow_reader(languages):
+        loading.set()
+        release.wait(5)
+        return real_reader(languages)
+
+    monkeypatch.setattr(sys.modules["easyocr"], "Reader", slow_reader)
+    reader = OcrReader("a")
+    results = []
+    thread = threading.Thread(target=lambda: results.append(reader.readtext("img")))
+    thread.start()
+    assert loading.wait(5)
+    # Returns at once while the slow load runs
+    done = threading.Event()
+    threading.Thread(target=lambda: (reader.set_language("f"), done.set())).start()
+    assert done.wait(1)
+    release.set()
+    thread.join(5)
+    # The read that started the load uses it; the next read rebuilds for French
+    assert results == [[(None, "en:img", 1.0)]]
+    assert reader.readtext("img") == [(None, "fr:img", 1.0)]
+    assert built == [["en"], ["fr"]]
 
 
 def test_restart_argv_keeps_other_arguments():

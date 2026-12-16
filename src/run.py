@@ -4,15 +4,15 @@ import queue
 import socket
 import sys
 import threading
+import time
 import warnings
 
 from config import (
     BIND_HOST,
     CLIENT_TIMEOUT,
-    DEFAULT_LANGUAGE,
     DEFAULT_MAX_MEMORY,
-    DEFAULT_SPEED,
-    DEFAULT_VOICE,
+    MAX_CLIENTS,
+    MAX_QUEUED_MESSAGES,
     MAX_SPEED,
     MIN_SPEED,
     PROMPT,
@@ -51,7 +51,11 @@ import nltk
 from input_hander import Args, get_input
 from models import TTSPlayer
 from utils import (
+    MessageTooLarge,
+    OcrJob,
     OcrReader,
+    OcrResult,
+    check_image,
     clear_history,
     display_help,
     display_languages,
@@ -61,13 +65,21 @@ from utils import (
     get_language_map,
     get_rss_mb,
     get_voices,
+    is_address_in_use,
     is_client_message,
     is_command_message,
+    is_spoken_text,
+    is_transient_accept_error,
     over_memory_limit,
+    put_if_room,
     read_client_message,
     restart_argv,
+    run_command_lines,
     split_text_to_sentences,
 )
+
+# Seconds to wait before accepting again after a passing accept() error
+ACCEPT_RETRY_DELAY = 0.5
 
 
 def stop_and_wait(player: TTSPlayer) -> None:
@@ -109,8 +121,6 @@ def start(args: Args) -> None:
                 nltk.download("punkt", quiet=True)
                 nltk.download("punkt_tab", quiet=True)
             console.print("[bold green]Downloading nltk tokenizers finished!")
-
-        # audio_warmup()
 
         if args.setup:
             # Pre-download the OCR model, which is otherwise loaded on first use
@@ -171,7 +181,7 @@ def start(args: Args) -> None:
                 args.verbose,
                 args.history_off,
                 args.device,
-                args.ctrl_c,
+                args.ctrl_c_off,
                 PROMPT,
             )
     except KeyboardInterrupt:
@@ -180,6 +190,10 @@ def start(args: Args) -> None:
         console.print("\n")
     except Exception as e:
         console.print(f"[bold red]Error:[/] {str(e)}")
+        if args.verbose:
+            console.print_exception()
+        else:
+            console.print("[dim]Run with --verbose for the full traceback.[/]")
 
 
 def get_max_memory(max_memory: int | None, pipeline: KPipeline) -> int:
@@ -197,43 +211,113 @@ def restart_daemon(server_socket: socket.socket, player: TTSPlayer) -> None:
     os.execv(sys.executable, [sys.executable, *argv])
 
 
-def speak_thread(clipboard_data: str, player: TTSPlayer) -> None:
+def speak_thread(
+    clipboard_data: str, player: TTSPlayer, start_paused: bool = False
+) -> None:
     """Player speak wrapper"""
     try:
-        if not player.speak(clipboard_data, console_mode=False):
+        if not player.speak(
+            clipboard_data, console_mode=False, start_paused=start_paused
+        ):
             print("Playback dropped, waiting for the next message")
     except Exception as e:
         print(f"Error in thread: {str(e)}")
 
 
+def stop_playback_thread(player: TTSPlayer, thread: threading.Thread | None) -> None:
+    """Stop the playback running in thread and wait until it has finished"""
+    if thread is None or not thread.is_alive():
+        return
+    print("Stopping previous playback...")
+    player.stop_playback()
+    # Two generations must never share the pipeline, so there is no time limit
+    thread.join(TIMEOUT)
+    if thread.is_alive():
+        print(f"Playback still ending after {TIMEOUT}s, waiting for it...")
+    # Short joins keep Ctrl+C responsive on Windows
+    while thread.is_alive():
+        thread.join(1)
+
+
+def ocr_image(
+    generation: int,
+    image_reader: OcrReader,
+    image: bytes,
+    messages: "queue.Queue[bytes | OcrResult | None]",
+) -> None:
+    """Read the text of an image and queue it to be spoken"""
+    reason = check_image(image)
+    if reason is not None:
+        print(f"Dropped image: {reason}")
+        return
+    try:
+        results = image_reader.readtext(image)
+    except Exception as e:
+        print(f"Error reading image: {e}")
+        return
+    text = " ".join(text for _, text, _ in results if text).strip()
+    if text:
+        messages.put(OcrResult(generation, text))
+    else:
+        print("No text found in the image")
+
+
 def read_client(
-    conn: socket.socket, addr: tuple, messages: "queue.Queue[bytes]"
+    conn: socket.socket,
+    addr: tuple,
+    messages: "queue.Queue[bytes | OcrResult | None]",
+    readers: threading.BoundedSemaphore,
 ) -> None:
     """Read one message in its own thread so a silent client can't block others"""
-    with conn:
-        try:
-            data = read_client_message(conn, CLIENT_TIMEOUT)
-        except OSError as e:
-            print(f"Dropped {addr}: {e}")
-            return
+    try:
+        with conn:
+            try:
+                data = read_client_message(conn, CLIENT_TIMEOUT)
+            except MessageTooLarge as e:
+                print(f"Dropped {addr}: message {e}")
+                return
+            except OSError as e:
+                print(f"Dropped {addr}: {e}")
+                return
+    finally:
+        readers.release()
     if data is None:
-        print(f"Dropped {addr}: no data within {CLIENT_TIMEOUT}s")
+        print(f"Dropped {addr}: no complete message in time")
     elif not is_client_message(data):
         print(f"Dropped {addr}: unrecognized {len(data)}-byte message")
-    else:
-        messages.put(data)
+    elif not put_if_room(messages, data, MAX_QUEUED_MESSAGES):
+        print(f"Dropped {addr}: too many messages waiting")
 
 
 def accept_clients(
-    server_socket: socket.socket, messages: "queue.Queue[bytes]"
+    server_socket: socket.socket, messages: "queue.Queue[bytes | OcrResult | None]"
 ) -> None:
-    """Accept connections forever, handing each to a reader thread"""
+    """Accept connections, handing each to a reader thread; None on messages if it can't"""
+    readers = threading.BoundedSemaphore(MAX_CLIENTS)
     while True:
-        conn, addr = server_socket.accept()
+        try:
+            conn, addr = server_socket.accept()
+        except OSError as e:
+            if is_transient_accept_error(e):
+                print(f"Accepting a connection failed, retrying: {e}")
+                time.sleep(ACCEPT_RETRY_DELAY)
+                continue
+            print(f"Accepting connections failed: {e}")
+            messages.put(None)
+            return
+        if not readers.acquire(blocking=False):
+            print(f"Dropped {addr}: too many clients at once")
+            conn.close()
+            continue
         print(f"Connected by {addr}")
-        threading.Thread(
-            target=read_client, args=(conn, addr, messages), daemon=True
-        ).start()
+        try:
+            threading.Thread(
+                target=read_client, args=(conn, addr, messages, readers), daemon=True
+            ).start()
+        except RuntimeError as e:
+            print(f"Dropped {addr}: {e}")
+            readers.release()
+            conn.close()
 
 
 def run_daemon(
@@ -248,6 +332,11 @@ def run_daemon(
 ) -> None:
     """Start daemon mode"""
     current_thread = None
+    # A !pause that came while an image was being read, so its text starts paused
+    pause_ocr_text = False
+    # One image is read at a time and the newest waits; text that comes
+    # back is dropped if newer input came
+    ocr_job = OcrJob()
     # Only restart once something was read, so a low limit can't loop
     has_spoken = False
     player = TTSPlayer(pipeline, language, voice, speed, verbose)
@@ -258,6 +347,69 @@ def run_daemon(
         max_memory = 0
     elif max_memory > 0:
         print(f"Restarting when idle above {max_memory} MB")
+
+    def handle_command(cmd: str, arg: str) -> None:
+        """Run one !command"""
+        nonlocal current_thread, has_spoken, pause_ocr_text
+        if cmd == "!lang":
+            if player.change_language(arg, device):
+                print(f"Language changed to: {player.languages[arg]}")
+                image_reader.set_language(arg)
+            else:
+                print("Invalid language code.")
+
+        elif cmd == "!voice":
+            language = player.language
+            if player.change_voice(arg, device):
+                if player.language != language:
+                    print(
+                        f"Language changed to {player.languages[player.language]} to match the voice"
+                    )
+                    image_reader.set_language(player.language)
+                print(f"Voice changed to: {arg}")
+            else:
+                print("Invalid voice.")
+
+        elif cmd == "!speed":
+            try:
+                new_speed = float(arg)
+                if player.change_speed(new_speed):
+                    print(f"Speed changed to: {new_speed}")
+                else:
+                    print(f"Speed must be between {MIN_SPEED} and {MAX_SPEED}")
+            except ValueError:
+                print("Invalid speed value")
+
+        elif cmd == "!pause":
+            player.pause_playback()
+            if ocr_job.busy():
+                pause_ocr_text = True
+        elif cmd == "!resume":
+            pause_ocr_text = False
+            player.resume_playback()
+        elif cmd == "!back":
+            player.back_sentence()
+        elif cmd == "!next":
+            player.skip_sentence()
+        elif cmd in ("!stop", "!exit", "!status"):
+            # The text of an image being read is dropped too, and a waiting image
+            ocr_job.cancel()
+            pause_ocr_text = False
+            stop_playback_thread(player, current_thread)
+            if cmd == "!exit":
+                print("Exiting...")
+                sys.exit(0)
+            if cmd == "!status":
+                status_str = format_status(player.language, player.voice, player.speed)
+                current_thread = threading.Thread(
+                    target=speak_thread,
+                    args=(status_str, player),
+                )
+                current_thread.daemon = True
+                current_thread.start()
+                has_spoken = True
+        else:
+            print(f"Unknown command: {cmd}")
 
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_socket:
@@ -270,7 +422,9 @@ def run_daemon(
             print(f"Listening on {BIND_HOST}:{port}...")
 
             # Messages are handled here, one at a time, in arrival order.
-            messages: queue.Queue[bytes] = queue.Queue()
+            # None means connections can't be accepted anymore. Client
+            # messages are capped by put_if_room; None and OCR results never are.
+            messages: queue.Queue[bytes | OcrResult | None] = queue.Queue()
             threading.Thread(
                 target=accept_clients, args=(server_socket, messages), daemon=True
             ).start()
@@ -280,7 +434,9 @@ def run_daemon(
                     # A timeout keeps Ctrl+C responsive on Windows.
                     data = messages.get(timeout=1)
                 except queue.Empty:
-                    idle = current_thread is None or not current_thread.is_alive()
+                    idle = not ocr_job.busy() and (
+                        current_thread is None or not current_thread.is_alive()
+                    )
                     if (
                         has_spoken
                         and idle
@@ -289,98 +445,55 @@ def run_daemon(
                         print(f"Memory above {max_memory} MB while idle, restarting...")
                         restart_daemon(server_socket, player)
                     continue
+                if data is None:
+                    # Exit with an error, so systemd restarts the daemon
+                    print("Exiting...")
+                    stop_playback_thread(player, current_thread)
+                    sys.exit(1)
+                start_paused = False
                 try:
-                    if data.startswith(b"IMAGE:"):
-                        results = image_reader.readtext(data[6:])
-                        clipboard_data = ""
-                        clipboard_data = " ".join(
-                            text for _, text, _ in results if text
-                        ).strip()
-                        if not clipboard_data:
+                    if isinstance(data, OcrResult):
+                        # Comes back here, so it keeps its place among messages
+                        if not ocr_job.is_current(data):
+                            print("Dropped the text of an image: newer input came")
                             continue
+                        clipboard_data = data.text
+                        start_paused, pause_ocr_text = pause_ocr_text, False
+                    elif data.startswith(b"IMAGE:"):
+                        # OCR runs aside, so !stop and !pause still work meanwhile;
+                        # the text it finds comes back as an OcrResult
+                        print(f"Received a {len(data) - 6}-byte image")
+                        if ocr_job.busy():
+                            print("Reading it after the image being read now")
+                        ocr_job.submit(ocr_image, image_reader, data[6:], messages)
+                        # A new image starts unpaused, like new text
+                        pause_ocr_text = False
+                        has_spoken = True
+                        continue
                     elif data.startswith(b"TEXT:"):
                         clipboard_data = data[5:].decode(errors="replace")
                     else:
                         clipboard_data = data.decode(errors="replace")
+                    # Any text read now wins over an image still being read,
+                    # with or without the TEXT: prefix
+                    if isinstance(data, bytes) and is_spoken_text(data):
+                        ocr_job.cancel()
+                        pause_ocr_text = False
 
-                    print(f"Received {clipboard_data[:20]}...")
-
-                    # Handle commands (clipboard text starting with "!" is read aloud)
-                    if is_command_message(data):
-                        parts = clipboard_data.split(maxsplit=1)
-                        cmd = parts[0].lower()
-                        arg = parts[1] if len(parts) > 1 else ""
-
-                        if cmd == "!lang":
-                            if player.change_language(arg, device):
-                                print(f"Language changed to: {player.languages[arg]}")
-                                image_reader.set_language(arg)
-                            else:
-                                print("Invalid language code.")
-
-                        elif cmd == "!voice":
-                            if player.change_voice(arg):
-                                print(f"Voice changed to: {arg}")
-                            else:
-                                print("Invalid voice.")
-
-                        elif cmd == "!speed":
-                            try:
-                                new_speed = float(arg)
-                                if player.change_speed(new_speed):
-                                    print(f"Speed changed to: {new_speed}")
-                                else:
-                                    print(
-                                        f"Speed must be between {MIN_SPEED} and {MAX_SPEED}"
-                                    )
-                            except ValueError:
-                                print("Invalid speed value")
-
-                        elif cmd == "!pause":
-                            player.pause_playback()
-                        elif cmd == "!resume":
-                            player.resume_playback()
-                        elif cmd == "!back":
-                            player.back_sentence()
-                        elif cmd == "!next":
-                            player.skip_sentence()
-                        elif cmd in ("!stop", "!exit", "!status"):
-                            if current_thread is not None and current_thread.is_alive():
-                                print("Stopping previous playback...")
-                                player.stop_playback()
-                                current_thread.join()
-                            if cmd == "!exit":
-                                print("Exiting...")
-                                if (
-                                    current_thread is not None
-                                    and current_thread.is_alive()
-                                ):
-                                    print("Stopping previous playback...")
-                                    player.stop_playback()
-                                    current_thread.join()
-                                sys.exit(0)
-                            if cmd == "!status":
-                                status_str = format_status(
-                                    player.language, player.voice, player.speed
-                                )
-                                current_thread = threading.Thread(
-                                    target=speak_thread,
-                                    args=(status_str, player),
-                                )
-                                current_thread.daemon = True
-                                current_thread.start()
-                                has_spoken = True
+                    # Handle commands (clipboard text starting with "!" is read aloud).
+                    # A message may hold several commands, one per line, run in order;
+                    # one failing doesn't skip the rest.
+                    if isinstance(data, bytes) and is_command_message(data):
+                        run_command_lines(clipboard_data, handle_command)
                     else:
-                        if current_thread is not None and current_thread.is_alive():
-                            print("Stopping previous playback...")
-                            player.stop_playback()
-                            current_thread.join()
+                        print(f"Received {len(clipboard_data)} characters")
+                        stop_playback_thread(player, current_thread)
                         sentences = split_text_to_sentences(
                             clipboard_data, player.nltk_language
                         )
                         current_thread = threading.Thread(
                             target=speak_thread,
-                            args=(sentences, player),
+                            args=(sentences, player, start_paused),
                         )
                         current_thread.daemon = True
                         current_thread.start()
@@ -402,7 +515,7 @@ def run_daemon(
             player.stop_playback()
             current_thread.join(timeout=1)
         try:
-            if "Address already in use" in str(e):
+            if is_address_in_use(e):
                 print(f"Error: Port {port} is already in use.")
                 print("This could be due to:")
                 print("  - Another instance of this program running.")
@@ -414,11 +527,12 @@ def run_daemon(
                 print(
                     "  - Alternatively, use a different port with the --port option (e.g., --port 9911)."
                 )
+            # Spoken with the current language and voice, which match each other
             run_cli(
-                pipeline,
-                DEFAULT_LANGUAGE,
-                DEFAULT_VOICE,
-                DEFAULT_SPEED,
+                player.pipeline,
+                player.language,
+                player.voice,
+                player.speed,
                 False,
                 f"Error: {str(e)[:40]}. for more info see logs. Exiting.",
                 None,
@@ -444,7 +558,7 @@ def run_with_all(
     sentences = split_text_to_sentences(input_text, player.nltk_language)
     try:
         for voice in target_voices:
-            player.change_voice(voice)
+            player.change_voice(voice, None)
             console.print(f"[cyan]{voice} speaking:[/] {input_text[:30]}")
             if not player.speak(sentences, console_mode=False):
                 sys.exit(1)
@@ -518,12 +632,12 @@ def run_console(
     verbose: bool,
     history_off: bool,
     device: str | None,
-    ctrlc: bool,
+    ctrl_c_off: bool,
     prompt="> ",
 ) -> None:
     """Run an interactive TTS session with dynamic settings."""
 
-    player = TTSPlayer(pipeline, language, voice, speed, verbose, ctrlc)
+    player = TTSPlayer(pipeline, language, voice, speed, verbose, ctrl_c_off)
 
     console.rule("[bold green]Interactive TTS started[/]")
     display_help()
@@ -555,7 +669,12 @@ def run_console(
                         display_languages()
 
                 elif cmd == "!voice":
-                    if player.change_voice(arg):
+                    language = player.language
+                    if player.change_voice(arg, device):
+                        if player.language != language:
+                            console.print(
+                                f"[green]Language changed to {player.languages[player.language]} to match the voice[/]"
+                            )
                         console.print(f"[green]Voice changed to:[/] {arg}")
                     else:
                         console.print("[red]Invalid voice.[/]")

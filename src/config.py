@@ -43,6 +43,17 @@ PORT = 5600
 DEFAULT_MAX_MEMORY = 3000
 # Seconds the daemon waits for a client to send before dropping it.
 CLIENT_TIMEOUT = 5
+# Seconds a client has to send its whole message
+CLIENT_DEADLINE = 30
+# Clients read at once; more are dropped until one finishes
+MAX_CLIENTS = 8
+# Client messages waiting to be handled; more are dropped until some are
+MAX_QUEUED_MESSAGES = 16
+# Largest message the daemon reads, by payload type
+MAX_TEXT_BYTES = 2_000_000
+MAX_IMAGE_BYTES = 20_000_000
+# Largest image the daemon OCRs; decoding takes a few bytes per pixel
+MAX_IMAGE_PIXELS = 40_000_000
 TITLE = "KokoroDoki"
 WINDOW_SIZE = "900x680"
 MIN_WINDOW_SIZE = (640, 480)

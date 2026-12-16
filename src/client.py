@@ -1,4 +1,5 @@
 import argparse
+import math
 import os
 import platform
 import socket
@@ -7,10 +8,19 @@ import sys
 from enum import Enum
 
 if platform.system() == "Windows":
-    import pyperclip
+    try:
+        import pyperclip
+    except ImportError:
+        pyperclip = None
 
 from config import DEFAULT_LANGUAGE, HOST, MAX_SPEED, MIN_SPEED, PORT
-from utils import display_languages, display_voices, get_language_map, get_voices
+from utils import (
+    display_languages,
+    display_voices,
+    get_language_map,
+    get_voices,
+    message_limit,
+)
 
 
 class Action(Enum):
@@ -132,6 +142,9 @@ def get_text(clipboard: bool) -> str | bytes | None:
 
     if platform.system() == "Windows":
         # On Windows use pyperclip
+        if pyperclip is None:
+            print("Error: pyperclip is not installed. Please install it first.")
+            return None
         try:
             return pyperclip.paste()
         except pyperclip.PyperclipException as e:
@@ -150,44 +163,59 @@ def get_text(clipboard: bool) -> str | bytes | None:
         return read_x11_selection()
 
 
+def format_mb(size: int) -> str:
+    """Return a byte count in MB, rounded up to 0.1 so it never reads as the limit"""
+    return f"{math.ceil(size / 100_000) / 10:g} MB"
+
+
+def message_size_error(message: bytes) -> str | None:
+    """Why the daemon would refuse message for its size, None if it fits"""
+    limit = message_limit(message[:6])
+    if len(message) <= limit:
+        return None
+    kind = "Image is too large" if message.startswith(b"IMAGE:") else "Text is too long"
+    return f"{kind} to send ({format_mb(len(message))}, limit {format_mb(limit)})"
+
+
+def send_message(message: bytes) -> None:
+    """Send one message to the daemon, exiting with an error if it is too large"""
+    error = message_size_error(message)
+    if error is not None:
+        print(f"Error: {error}")
+        sys.exit(1)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client_socket:
+        client_socket.connect((HOST, PORT))
+        client_socket.sendall(message)
+
+
 def send_text(clipboard: bool) -> None:
     """Send selected text or clipboard content"""
     content = get_text(clipboard)
-    if content is not None:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client_socket:
-            client_socket.connect((HOST, PORT))
-            if isinstance(content, bytes):
-                client_socket.sendall(b"IMAGE:" + content)
-            else:
-                client_socket.sendall(b"TEXT:" + content.encode())
+    if isinstance(content, bytes):
+        send_message(b"IMAGE:" + content)
+    elif content is not None:
+        send_message(b"TEXT:" + content.encode())
 
 
 def send_action(action: str) -> None:
     """Send action"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client_socket:
-        client_socket.connect((HOST, PORT))
-        client_socket.sendall(action.encode())
+    send_message(action.encode())
 
 
-def send_speed(speed: float) -> None:
-    """Send new speed"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client_socket:
-        client_socket.connect((HOST, PORT))
-        client_socket.sendall(f"!speed {speed}".encode())
-
-
-def send_language(language: str) -> None:
-    """Send new language"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client_socket:
-        client_socket.connect((HOST, PORT))
-        client_socket.sendall(f"!lang {language}".encode())
-
-
-def send_voice(voice: str) -> None:
-    """Send new voice"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client_socket:
-        client_socket.connect((HOST, PORT))
-        client_socket.sendall(f"!voice {voice}".encode())
+def settings_commands(
+    speed: float | None, language: str | None, voice: str | None, status: bool
+) -> list[str]:
+    """Return the daemon commands for the requested changes, in the order to run them"""
+    commands = []
+    if language is not None:
+        commands.append(f"!lang {language}")
+    if speed is not None:
+        commands.append(f"!speed {speed}")
+    if voice is not None:
+        commands.append(f"!voice {voice}")
+    if status:
+        commands.append("!status")
+    return commands
 
 
 def parse_args() -> tuple[Action, float | None, str | None, str | None, bool, bool]:
@@ -335,18 +363,13 @@ def send(
         send_action(ACTION_COMMANDS[action])
         return
 
-    if speed is None and voice is None and language is None and not status:
+    commands = settings_commands(speed, language, voice, status)
+    if not commands:
         send_text(clipboard)
         return
 
-    if language is not None:
-        send_language(language)
-    if speed is not None:
-        send_speed(speed)
-    if voice is not None:
-        send_voice(voice)
-    if status:
-        send_action("!status")
+    # One message, so the daemon runs them in this order
+    send_action("\n".join(commands))
 
 
 def main():
@@ -357,6 +380,9 @@ def main():
     except ConnectionRefusedError:
         print(f"Error: No kokorodoki daemon is listening on {HOST}:{PORT}.")
         print("Start it with: kokorodoki --daemon")
+        sys.exit(1)
+    except OSError as e:
+        print(f"Error: Sending to the daemon on {HOST}:{PORT} failed: {e}")
         sys.exit(1)
 
 

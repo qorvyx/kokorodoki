@@ -1,8 +1,12 @@
 import os
+import platform
 from pathlib import Path
 
 
 def install_service():
+    if platform.system() != "Linux":
+        print("The service is a systemd user unit, so it is only for Linux.")
+        return
     home = Path.home()
     service_path = home / ".config/systemd/user/kokorodoki.service"
 
@@ -12,7 +16,7 @@ def install_service():
 
     content = f"""[Unit]
 Description=KokoroDoki
-After=network.target sound.target
+After=sound.target
 Wants=sound.target
 
 [Service]

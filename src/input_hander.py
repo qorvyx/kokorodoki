@@ -42,7 +42,7 @@ class Args:
     gui: bool
     theme: int
     verbose: bool
-    ctrl_c: bool
+    ctrl_c_off: bool
     is_srt_file: bool
 
 
@@ -301,7 +301,7 @@ def parse_args() -> Args:
             sys.exit(1)
 
         # Check if it's an SRT file based on extension
-        is_srt_file = args.file.lower().endswith((".srt", ".SRT"))
+        is_srt_file = args.file.lower().endswith(".srt")
 
         # Validate SRT files can't be used with --all
         if is_srt_file and args.all:

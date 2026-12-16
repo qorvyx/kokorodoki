@@ -197,7 +197,7 @@ class Gui:
     def change_voice(self, voice: str) -> None:
         """Change voice"""
         self.current_voice = voice
-        self.player.change_voice(self.current_voice)
+        self.player.change_voice(self.current_voice, self.device)
         self.set_status(f"Voice set to {self.current_voice}")
 
     def change_lang(self, language: str) -> None:

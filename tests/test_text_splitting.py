@@ -3,7 +3,6 @@ import pytest
 from utils import (
     MAX_SENTENCE_LEN_NO_SPACES,
     get_default_voice,
-    merge_short_sentences,
     split_by_words,
     split_long_sentence,
     split_text_to_sentences,
@@ -52,14 +51,6 @@ def test_split_long_sentence_without_punctuation():
 
     assert all(len(c) <= 60 for c in chunks)
     assert " ".join(chunks) == sentence
-
-
-def test_merge_short_sentences():
-    assert merge_short_sentences([]) == []
-    assert merge_short_sentences(["a. ", "b. ", "c" * 60], min_len=5) == [
-        "a. b. ",
-        "c" * 60,
-    ]
 
 
 def test_split_long_sentence_uses_cjk_commas():

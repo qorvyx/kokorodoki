@@ -1,9 +1,11 @@
+import os
 import platform
 import queue
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
 import librosa
 import numpy as np
@@ -27,6 +29,93 @@ from utils import (
     split_text_to_sentences,
 )
 
+# Chunks generated ahead of playback; generation waits while the queue is
+# full, so a long text never holds all of its audio in memory
+MAX_QUEUED_CHUNKS = 8
+# Played chunks kept for "back"
+MAX_BACK_CHUNKS = 50
+# Silence this many dB below the peak is trimmed from each chunk
+TRIM_TOP_DB = 60
+
+
+def partial_path(output_file) -> str:
+    """Where an export is written until it is complete"""
+    return f"{output_file}.part"
+
+
+def discard_partial(path: str) -> None:
+    """Delete an unfinished export, if there is one"""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def put_unless_stopped(
+    audio_queue: queue.Queue, item, stop_event: threading.Event, poll: float = 0.2
+) -> bool:
+    """Put item, waiting while the queue is full; False if stop_event is set first"""
+    while not stop_event.is_set():
+        try:
+            audio_queue.put(item, timeout=poll)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
+def clear_queue(audio_queue: queue.Queue) -> None:
+    """Drop queued chunks and wake a generator waiting for room"""
+    with audio_queue.mutex:
+        audio_queue.queue.clear()
+        audio_queue.not_full.notify_all()
+
+
+class TimedWriter:
+    """Writes clips at frame offsets to a sound file, mixing overlaps and padding gaps
+
+    Clips must come sorted by start. Only the frames a later clip can still
+    overlap are kept in memory; everything before them is written out.
+    """
+
+    def __init__(self, out, silence_block: int = SAMPLE_RATE * 10):
+        self.out = out
+        self.silence_block = silence_block
+        # Frames already written
+        self.written = 0
+        # Frames from self.written on, still open to mixing
+        self.pending = np.zeros(0, dtype=np.float32)
+
+    def add(self, start: int, clip) -> None:
+        """Mix a clip in at frame start"""
+        start = max(start, self.written)
+        self._flush_until(start)
+        end = start - self.written + len(clip)
+        if end > len(self.pending):
+            self.pending = np.concatenate(
+                [self.pending, np.zeros(end - len(self.pending), dtype=np.float32)]
+            )
+        self.pending[end - len(clip) : end] += clip
+
+    def finish(self, total: int) -> None:
+        """Write the rest, padded with silence up to total frames"""
+        self._flush_until(max(total, self.written + len(self.pending)))
+
+    def _flush_until(self, frame: int) -> None:
+        """Write every frame before frame"""
+        count = frame - self.written
+        if count <= 0:
+            return
+        head, self.pending = self.pending[:count], self.pending[count:]
+        if len(head):
+            self.out.write(np.clip(head, -1.0, 1.0))
+        silence = count - len(head)
+        while silence > 0:
+            block = min(silence, self.silence_block)
+            self.out.write(np.zeros(block, dtype=np.float32))
+            silence -= block
+        self.written = frame
+
 
 class TTSPlayer:
     """Class to handle TTS generation and playback."""
@@ -38,7 +127,7 @@ class TTSPlayer:
         voice: str,
         speed: float,
         verbose: bool,
-        ctrlc: bool = True,
+        ctrl_c_off: bool = False,
     ):
         self.pipeline = pipeline
         self.language = language
@@ -48,7 +137,9 @@ class TTSPlayer:
         self.verbose = verbose
         self.languages = get_language_map()
         self.voices = get_voices()
-        self.audio_queue = queue.Queue()
+        # Each speak() gets a new queue and stop event, so an older playback
+        # that is still ending can't take from or be resumed by a newer one
+        self.audio_queue = queue.Queue(maxsize=MAX_QUEUED_CHUNKS)
         self.stop_event = threading.Event()
         self.skip = threading.Event()
         self.back = threading.Event()
@@ -56,39 +147,53 @@ class TTSPlayer:
         self.back_number = 0
         self.audio_player = None
         self._threads: list[threading.Thread] = []
-        self.ctrlc = not ctrlc
+        # Whether Ctrl+C ends the playback in console mode
+        self.ctrlc = not ctrl_c_off
         self.print_complete = True
-        # Why the last speak() failed, None if it played
+        # Why the last speak() failed (device, playback or generation), None if it played
         self.device_error: str | None = None
 
-    def change_language(self, new_lang: str, device: str | None) -> bool:
-        """Change the language and reinitialize the pipeline."""
+    def change_language(
+        self, new_lang: str, device: str | None, voice: str | None = None
+    ) -> bool:
+        """Change the language and reinitialize the pipeline, voice must match it"""
         if new_lang == self.language:
+            if voice is not None:
+                self.voice = voice
             return True
         if new_lang in self.languages:
             # Load first, so a failed load keeps the current language.
             # The loaded model is shared, only the G2P is new.
-            self.pipeline = KPipeline(
+            pipeline = KPipeline(
                 lang_code=new_lang,
                 repo_id=REPO_ID,
                 model=self.pipeline.model,
                 device=device,
             )
-            self.language = new_lang
-            if not self.voice.startswith(new_lang):
-                self.change_voice(
-                    next(voice for voice in get_voices() if voice.startswith(new_lang))
+            if voice is None:
+                voice = self.voice
+            if not voice.startswith(new_lang):
+                voice = next(
+                    voice for voice in get_voices() if voice.startswith(new_lang)
                 )
-            self.nltk_language = get_nltk_language(self.language)
+            # Changed together, so a running generation never sees a mix
+            with self.lock:
+                self.pipeline = pipeline
+                self.language = new_lang
+                self.voice = voice
+                self.nltk_language = get_nltk_language(self.language)
             return True
         return False
 
-    def change_voice(self, new_voice: str) -> bool:
-        """Change the voice."""
-        if new_voice in self.voices:
+    def change_voice(self, new_voice: str, device: str | None) -> bool:
+        """Change the voice, switching the language to the voice's if it differs"""
+        if new_voice not in self.voices:
+            return False
+        if new_voice.startswith(self.language):
             self.voice = new_voice
             return True
-        return False
+        # A voice's first letter is its language code
+        return self.change_language(new_voice[0], device, new_voice)
 
     def change_speed(self, new_speed: float) -> bool:
         """Change the speech speed."""
@@ -97,55 +202,74 @@ class TTSPlayer:
             return True
         return False
 
-    def trim_silence(self, audio, threshold=0.003):
-        """Trim silence from the beginning and end of an audio chunk."""
-        # Convert to absolute values to handle negative amplitudes
-        abs_audio = np.abs(audio)
-        # Find indices where amplitude exceeds threshold
-        non_silent = np.where(abs_audio > threshold)[0]
-
-        if len(non_silent) == 0:
-            return audio
-
-        # Trim the audio
-        start_idx = non_silent[0]
-        end_idx = non_silent[-1] + 1
-        return audio[start_idx:end_idx]
-
-    def generate_audio(self, text: str | list) -> None:
-        """Generate audio chunks and put them in the queue."""
+    def generate_audio(
+        self,
+        text: str | list,
+        stop_event: threading.Event | None = None,
+        audio_queue: queue.Queue | None = None,
+        result: dict | None = None,
+    ) -> None:
+        """Generate audio chunks and put them in the queue, a failure is put in result["error"]"""
+        if stop_event is None:
+            stop_event = self.stop_event
+        if audio_queue is None:
+            audio_queue = self.audio_queue
         try:
+            # The text was split for this language, so its pipeline is kept
+            # even if the language changes during the playback
+            with self.lock:
+                pipeline, language, voice = self.pipeline, self.language, self.voice
             sentences = [text] if isinstance(text, str) else text
             for index, sentence in enumerate(sentences):
-                generator = self.pipeline(
-                    sentence, voice=self.voice, speed=self.speed, split_pattern=None
+                # Checked before each pipeline call, so a stopped generation
+                # doesn't run inference for another chunk
+                if stop_event.is_set():
+                    return
+                # Voice and speed changes apply from the next sentence
+                if self.voice.startswith(language):
+                    voice = self.voice
+                generator = pipeline(
+                    sentence, voice=voice, speed=self.speed, split_pattern=None
                 )
 
-                for result in generator:
-                    if self.stop_event.is_set():
-                        self.audio_queue.put(None)
+                for output in generator:
+                    if stop_event.is_set():
                         return
 
-                    if result.audio is not None:
-                        audio = result.audio.numpy()
+                    if output.audio is not None:
+                        audio = output.audio.numpy()
                         if self.verbose:
                             console.print(
-                                f"[dim]Generated: {result.graphemes[:30]}...[/]"
+                                f"[dim]Generated: {output.graphemes[:30]}...[/]"
                             )
                         # Trim silence for smooth reading
-                        trimed_audio, _ = librosa.effects.trim(audio, top_db=60)
-                        # trimed_audio = self.trim_silence(audio, threshold=0.001)
+                        trimed_audio, _ = librosa.effects.trim(
+                            audio, top_db=TRIM_TOP_DB
+                        )
                         # Tag each chunk with its sentence so the GUI highlights
                         # the right one when a sentence yields several chunks.
-                        self.audio_queue.put((index, trimed_audio))
+                        if not put_unless_stopped(
+                            audio_queue, (index, trimed_audio), stop_event
+                        ):
+                            return
+                        if stop_event.is_set():
+                            return
 
-            self.audio_queue.put(None)  # Signal end of generation
+            put_unless_stopped(audio_queue, None, stop_event)  # End of generation
         except Exception as e:
             console.print(f"[bold red]Generation error:[/] {str(e)}")
-            self.audio_queue.put(None)  # Ensure playback thread exits
+            if result is not None and result.get("error") is None:
+                result["error"] = f"Generation error: {e}"
+            # Ensure playback thread exits
+            put_unless_stopped(audio_queue, None, stop_event)
 
     def generate_audio_file(self, text: list | str, output_file="Output.wav") -> bool:
         """Generate audio file, return True if it was saved"""
+        out = None
+        # Written aside and moved over output_file once complete, so a failed
+        # or interrupted export never leaves a cut-off file in its place
+        part = partial_path(output_file)
+        saved = False
         try:
             with Progress(
                 SpinnerColumn("dots", style="yellow", speed=0.8),
@@ -158,27 +282,30 @@ class TTSPlayer:
                     total=None,
                 )
 
+                # Each chunk is written as it comes, so the whole audio is
+                # never held in memory
                 sentences = [text] if isinstance(text, str) else text
-                audio_chunks = []
                 for sentence in sentences:
                     generator = self.pipeline(
                         sentence, voice=self.voice, speed=self.speed, split_pattern=None
                     )
 
-                    for result in generator:
-                        if result.audio is None:
+                    for output in generator:
+                        if output.audio is None:
                             continue
                         trimed_audio, _ = librosa.effects.trim(
-                            result.audio.numpy(), top_db=70
+                            output.audio.numpy(), top_db=TRIM_TOP_DB
                         )
-                        audio_chunks.append(self.to_stereo(trimed_audio))
+                        if out is None:
+                            out = sf.SoundFile(part, "w", SAMPLE_RATE, 1, format="WAV")
+                        out.write(trimed_audio)
 
-                if not audio_chunks:
+                if out is None:
                     console.print("[bold red]Error:[/] No audio was generated")
                     return False
-
-                full_audio = np.concatenate(audio_chunks, axis=0)
-                sf.write(output_file, full_audio, SAMPLE_RATE, format="WAV")
+                out.close()
+                os.replace(part, output_file)
+                saved = True
 
                 progress.update(
                     task,
@@ -188,17 +315,21 @@ class TTSPlayer:
                 )
             return True
 
-        except KeyboardInterrupt:
-            console.print("\n[bold yellow]Exiting...[/]")
-            sys.exit()
         except Exception as e:
             console.print(f"[bold red]Generation error:[/] {str(e)}")
             return False
         finally:
+            if out is not None:
+                out.close()
+            if not saved:
+                discard_partial(part)
             release_memory()
 
     def generate_srt_timed_audio(self, srt_file: str, output_file="Output.wav") -> bool:
         """Generate timed audio based on SRT subtitle file, return True if it was saved"""
+        # Written aside and moved over output_file once complete
+        part = partial_path(output_file)
+        saved = False
         try:
             # Parse SRT file
             srt_entries = parse_srt_file(srt_file)
@@ -221,61 +352,58 @@ class TTSPlayer:
                 total_duration = max(entry.end_time for entry in srt_entries)
                 total_samples = int(total_duration * SAMPLE_RATE)
 
-                # Initialize stereo audio array with silence
-                full_audio = np.zeros((total_samples, 2))
-
-                for entry in srt_entries:
-                    # Split text into sentences for better processing
-                    sentences = split_text_to_sentences(entry.text, self.nltk_language)
-
-                    # Generate audio for this entry
-                    entry_audio_chunks = []
-                    for sentence in sentences:
-                        generator = self.pipeline(
-                            sentence,
-                            voice=self.voice,
-                            speed=self.speed,
-                            split_pattern=None,
+                # Written in time order, so only overlapping audio stays in memory
+                with sf.SoundFile(part, "w", SAMPLE_RATE, 1, format="WAV") as out:
+                    writer = TimedWriter(out)
+                    for entry in sorted(
+                        srt_entries, key=lambda entry: entry.start_time
+                    ):
+                        # Split text into sentences for better processing
+                        sentences = split_text_to_sentences(
+                            entry.text, self.nltk_language
                         )
 
-                        for result in generator:
-                            if result.audio is not None:
-                                trimmed_audio, _ = librosa.effects.trim(
-                                    result.audio.numpy(), top_db=70
-                                )
-                                entry_audio_chunks.append(self.to_stereo(trimmed_audio))
+                        # Generate audio for this entry
+                        entry_audio_chunks = []
+                        for sentence in sentences:
+                            generator = self.pipeline(
+                                sentence,
+                                voice=self.voice,
+                                speed=self.speed,
+                                split_pattern=None,
+                            )
 
-                    if entry_audio_chunks:
-                        # Concatenate all audio for this entry
-                        entry_audio = np.concatenate(entry_audio_chunks, axis=0)
+                            for output in generator:
+                                if output.audio is not None:
+                                    trimmed_audio, _ = librosa.effects.trim(
+                                        output.audio.numpy(), top_db=TRIM_TOP_DB
+                                    )
+                                    entry_audio_chunks.append(trimmed_audio)
 
-                        # Calculate timing
-                        start_sample = int(entry.start_time * SAMPLE_RATE)
-                        entry_duration = entry.end_time - entry.start_time
-                        target_samples = int(entry_duration * SAMPLE_RATE)
+                        if entry_audio_chunks:
+                            # Concatenate all audio for this entry
+                            entry_audio = np.concatenate(entry_audio_chunks)
 
-                        # Ensure we don't exceed the target duration
-                        if len(entry_audio) > target_samples:
-                            # If audio is too long, truncate it
-                            entry_audio = entry_audio[:target_samples]
+                            # Calculate timing
+                            start_sample = int(entry.start_time * SAMPLE_RATE)
+                            entry_duration = entry.end_time - entry.start_time
+                            target_samples = int(entry_duration * SAMPLE_RATE)
 
-                        # Calculate end sample
-                        end_sample = start_sample + len(entry_audio)
+                            # If audio is too long, truncate it to the entry, and
+                            # to the total audio length
+                            entry_audio = entry_audio[
+                                : min(target_samples, total_samples - start_sample)
+                            ]
 
-                        # Make sure we don't exceed the total audio length
-                        if end_sample > len(full_audio):
-                            end_sample = len(full_audio)
-                            entry_audio = entry_audio[: end_sample - start_sample]
+                            # Place audio at the correct timing, mixing overlapping entries
+                            if start_sample < total_samples and len(entry_audio):
+                                writer.add(start_sample, entry_audio)
 
-                        # Place audio at the correct timing, mixing overlapping entries
-                        if start_sample < len(full_audio):
-                            full_audio[start_sample:end_sample] += entry_audio
+                        progress.update(task, advance=1)
 
-                    progress.update(task, advance=1)
-
-                # Save the final audio
-                np.clip(full_audio, -1.0, 1.0, out=full_audio)
-                sf.write(output_file, full_audio, SAMPLE_RATE, format="WAV")
+                    writer.finish(total_samples)
+                os.replace(part, output_file)
+                saved = True
 
                 progress.update(
                     task,
@@ -284,60 +412,58 @@ class TTSPlayer:
                 )
             return True
 
-        except KeyboardInterrupt:
-            console.print("\n[bold yellow]Exiting...[/]")
-            sys.exit()
         except Exception as e:
             console.print(f"[bold red]SRT generation error:[/] {str(e)}")
             return False
         finally:
+            if not saved:
+                discard_partial(part)
             release_memory()
 
-    def to_stereo(self, chunk):
-        """Convert mono chunk to stereo"""
-        if chunk.ndim == 1:
-            return np.stack([chunk, chunk], axis=1)
-        if chunk.ndim == 2 and chunk.shape[1] == 2:
-            return chunk
-        raise ValueError(
-            f"Unsupported chunk shape: {chunk.shape}. Expected 1D (mono) or 2D (stereo)."
-        )
-
-    def play_audio(self, gui_highlight=None, result=None) -> None:
+    def play_audio(
+        self,
+        gui_highlight=None,
+        result=None,
+        stop_event: threading.Event | None = None,
+        audio_queue: queue.Queue | None = None,
+    ) -> None:
         """Play audio chunks from the queue, a failure is put in result["error"]"""
         if result is None:
             result = {}
+        if stop_event is None:
+            stop_event = self.stop_event
+        if audio_queue is None:
+            audio_queue = self.audio_queue
         if self.audio_player is None:
             self.audio_player = AudioPlayer(SAMPLE_RATE)
         self.audio_player.acquire()
         try:
             self.audio_player.open()
-            audio_chunks = []
-            audio_size = 0
+            # The last chunks played, for "back"
+            history: deque = deque(maxlen=MAX_BACK_CHUNKS)
             self.back_number = 0
             self.print_complete = True
             stopped = False
-            while not self.stop_event.is_set():
+            while not stop_event.is_set():
                 self.skip.clear()
                 self.back.clear()
                 with self.lock:
-                    back_number = self.back_number = min(self.back_number, audio_size)
-                if back_number > 0 and audio_size > 0:
-                    sentence_index, audio = audio_chunks[audio_size - back_number]
+                    back_number = self.back_number = min(self.back_number, len(history))
+                if back_number > 0:
+                    sentence_index, audio = history[-back_number]
                 else:
                     # A timeout re-checks stop_event, since a stop may have
                     # cleared the end-of-generation marker from the queue
                     try:
-                        item = self.audio_queue.get(timeout=0.2)
+                        item = audio_queue.get(timeout=0.2)
                     except queue.Empty:
                         continue
-                    self.audio_queue.task_done()
+                    audio_queue.task_done()
                     if item is None:
                         break
 
                     sentence_index, audio = item
-                    audio_chunks.append(item)
-                    audio_size += 1
+                    history.append(item)
 
                 if self.verbose:
                     console.print("[dim]Playing chunk...[/dim]")
@@ -348,7 +474,7 @@ class TTSPlayer:
                         (gui_highlight.highlight, (sentence_index,))
                     )
                 while self.audio_player.is_playing:
-                    if self.stop_event.is_set():
+                    if stop_event.is_set():
                         self.audio_player.stop()
                         stopped = True
                         break
@@ -368,7 +494,7 @@ class TTSPlayer:
             if gui_highlight is not None:
                 gui_highlight.queue.put(gui_highlight.remove_highlight)
             self.audio_player.stop()
-            if self.print_complete is True and not self.stop_event.is_set():
+            if self.print_complete is True and not stop_event.is_set():
                 console.print("[green]Playback complete.[/]\n")
         except Exception as e:
             if isinstance(e, AudioDeviceError):
@@ -378,7 +504,8 @@ class TTSPlayer:
                 result["error"] = f"Playback error: {e}"
                 console.print(f"[bold red]Playback error:[/] {e}")
             # Nothing more will be played, so stop generating the rest
-            self.stop_playback(False)
+            stop_event.set()
+            clear_queue(audio_queue)
             self.audio_player.stop()
             if gui_highlight is not None:
                 gui_highlight.queue.put(gui_highlight.remove_highlight)
@@ -388,6 +515,15 @@ class TTSPlayer:
     def is_active(self) -> bool:
         """Whether generation or playback threads from the last speak() are alive."""
         return any(thread.is_alive() for thread in self._threads)
+
+    @property
+    def playback_state(self) -> str:
+        """State of the last speak(): idle, paused or playing"""
+        if not self.is_active():
+            return "idle"
+        if self.audio_player is not None and not self.audio_player.playing:
+            return "paused"
+        return "playing"
 
     def wait_until_idle(self, timeout: float) -> bool:
         """Wait for the last speak()'s threads to finish; True if they did."""
@@ -407,9 +543,7 @@ class TTSPlayer:
     def stop_playback(self, printm=True) -> None:
         """Stop ongoing generation and playback."""
         self.stop_event.set()
-
-        with self.audio_queue.mutex:
-            self.audio_queue.queue.clear()
+        clear_queue(self.audio_queue)
 
         if printm:
             console.print("\n[yellow]Playback stopped.[/]\n")
@@ -424,26 +558,41 @@ class TTSPlayer:
         if self.audio_player is not None:
             self.audio_player.resume()
 
-    def speak(self, text: str | list, console_mode=True, gui_highlight=None) -> bool:
+    def speak(
+        self,
+        text: str | list,
+        console_mode=True,
+        gui_highlight=None,
+        start_paused=False,
+    ) -> bool:
         """Start TTS generation and playback, False if the playback failed."""
 
-        self.stop_event.clear()
         self.device_error = None
 
-        # New text always starts unpaused
-        self.resume_playback()
+        # New text starts unpaused, unless a pause came while it was prepared
+        if start_paused:
+            if self.audio_player is None:
+                self.audio_player = AudioPlayer(SAMPLE_RATE)
+            self.audio_player.pause()
+        else:
+            self.resume_playback()
 
-        # Make sure the queue is empty
-        with self.audio_queue.mutex:
-            self.audio_queue.queue.clear()
+        # A new session: an older generator that is still ending keeps its own
+        # (set) stop event and queue, so it can't leak into this one
+        stop_event = self.stop_event = threading.Event()
+        audio_queue = self.audio_queue = queue.Queue(maxsize=MAX_QUEUED_CHUNKS)
 
-        gen_thread = threading.Thread(
-            target=self.generate_audio, args=(text,), daemon=True
-        )
         # Per call, so an older playback that is still ending can't change it
         result = {"error": None}
+        gen_thread = threading.Thread(
+            target=self.generate_audio,
+            args=(text, stop_event, audio_queue, result),
+            daemon=True,
+        )
         play_thread = threading.Thread(
-            target=self.play_audio, args=(gui_highlight, result), daemon=True
+            target=self.play_audio,
+            args=(gui_highlight, result, stop_event, audio_queue),
+            daemon=True,
         )
         self._threads = [gen_thread, play_thread]
 
@@ -464,15 +613,14 @@ class TTSPlayer:
                 gen_thread.join()
                 play_thread.join()
             elif console_mode:
-                # self.stop_playback(False)
                 self.print_complete = False
                 console.print("\n[bold yellow]Type !p to pause.[/]")
             else:
-                console.print("\n[bold yellow]Exiting...[/]")
+                # The caller decides what Ctrl+C does
                 self.stop_playback(False)
                 gen_thread.join()
                 play_thread.join()
-                sys.exit()
+                raise
         release_memory()
         self.device_error = result["error"]
         return self.device_error is None
