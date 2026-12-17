@@ -12,6 +12,7 @@ from config import (
     MIN_SPEED,
     PORT,
     console,
+    get_version,
 )
 from utils import (
     display_languages,
@@ -72,6 +73,11 @@ def parse_args() -> Args:
         "--themes",
         action="store_true",
         help="Show the available gui themes",
+    )
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Show the version and exit",
     )
 
     parser.add_argument(
@@ -190,6 +196,10 @@ def parse_args() -> Args:
     )
 
     args = parser.parse_args()
+
+    if args.version:
+        print(f"kokorodoki {get_version()}")
+        sys.exit(0)
 
     # Display lists if requested
     if args.list_languages:

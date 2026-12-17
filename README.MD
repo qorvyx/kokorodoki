@@ -121,6 +121,7 @@ Make sure you have the following installed (see below for a guide):
 
 > For Windows instructions, see [windows.md](windows.md).
 > For Docker, see [docker.md](docker/DOCKER.md).
+> From the first release (v0.2.0) on, a ready-made image is published, so you don't have to build it (about 8 GB): `docker pull ghcr.io/qorvyx/kokorodoki:latest`.
 
 #### 1. Dependencies
 
@@ -253,6 +254,9 @@ kokorodoki
 
 # Show help
 kokorodoki -h
+
+# Show the installed version (also: doki --version)
+kokorodoki --version
 
 # List available voices
 kokorodoki --list-voices

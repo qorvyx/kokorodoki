@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [staging, master]
+  pull_request:
+    branches: [staging, master]
+  # release.yml runs the same checks before publishing
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # A newer push replaces a running check, but a release run is never cancelled
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The venv is filled by hand below with CPU torch; syncing it to uv.lock
+      # would pull the CUDA wheels back in
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libportaudio2 espeak-ng
+
+      - name: Lint
+        run: |
+          uvx ruff check src tests
+          uvx ruff format --check src tests
+
+      # Users get torch from uv.lock (cu121 wheels on Windows, PyPI's CUDA build on
+      # Linux). CI installs the same versions as CPU wheels, a fraction of the size,
+      # and everything else at the versions pinned in uv.lock.
+      - name: Install dependencies (CPU torch)
+        run: |
+          uv venv --python 3.12
+          uv run python .github/scripts/locked_torch.py > "$RUNNER_TEMP/torch.txt"
+          cat "$RUNNER_TEMP/torch.txt"
+          uv pip install -r "$RUNNER_TEMP/torch.txt" \
+            --index https://download.pytorch.org/whl/cpu
+          uv export --frozen --extra dev --no-emit-project --no-hashes \
+            --prune torch --prune torchvision --prune torchaudio \
+            -o "$RUNNER_TEMP/requirements-ci.txt"
+          uv pip install -r "$RUNNER_TEMP/requirements-ci.txt"
+          uv pip install --no-deps -e .
+
+      - name: Tests
+        run: uv run pytest -q
+
+      - name: CLI smoke test
+        run: |
+          uv run kokorodoki --version
+          uv run doki --version

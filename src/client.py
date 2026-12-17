@@ -13,7 +13,7 @@ if platform.system() == "Windows":
     except ImportError:
         pyperclip = None
 
-from config import DEFAULT_LANGUAGE, HOST, MAX_SPEED, MIN_SPEED, PORT
+from config import DEFAULT_LANGUAGE, HOST, MAX_SPEED, MIN_SPEED, PORT, get_version
 from utils import (
     display_languages,
     display_voices,
@@ -236,6 +236,11 @@ def parse_args() -> tuple[Action, float | None, str | None, str | None, bool, bo
         "--port", type=int, default=PORT, help=f"Choose a port number (default: {PORT})"
     )
     parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Show the version and exit",
+    )
+    parser.add_argument(
         "--status",
         action="store_true",
         help="Get current settings",
@@ -306,6 +311,10 @@ def parse_args() -> tuple[Action, float | None, str | None, str | None, bool, bo
     )
 
     args = parser.parse_args()
+
+    if args.version:
+        print(f"kokorodoki {get_version()}")
+        sys.exit(0)
 
     if args.list_languages:
         display_languages()
