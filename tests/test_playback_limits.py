@@ -74,6 +74,11 @@ def no_trim(monkeypatch):
     monkeypatch.setattr(models.librosa.effects, "trim", lambda audio, **kw: (audio, 0))
 
 
+def no_nltk(monkeypatch):
+    """SRT export splits each subtitle with nltk, whose data CI doesn't have"""
+    monkeypatch.setattr(models, "split_text_to_sentences", lambda text, lang: [text])
+
+
 def test_put_unless_stopped_gives_up_when_stopped():
     audio_queue = queue.Queue(maxsize=1)
     audio_queue.put(1)
@@ -344,6 +349,7 @@ def test_no_audio_file_without_audio(monkeypatch, tmp_path):
 
 def test_srt_audio_is_timed(monkeypatch, tmp_path):
     no_trim(monkeypatch)
+    no_nltk(monkeypatch)
     srt = tmp_path / "in.srt"
     srt.write_text(
         "1\n00:00:00,500 --> 00:00:01,000\nSecond.\n\n"
@@ -414,6 +420,7 @@ def write_srt(tmp_path):
 
 def test_srt_audio_leaves_no_partial_file(monkeypatch, tmp_path):
     no_trim(monkeypatch)
+    no_nltk(monkeypatch)
     srt = write_srt(tmp_path)
     output = tmp_path / "out.wav"
     player = make_player(FakePipeline())
@@ -424,6 +431,7 @@ def test_srt_audio_leaves_no_partial_file(monkeypatch, tmp_path):
 @pytest.mark.parametrize("error", [RuntimeError("boom"), KeyboardInterrupt()])
 def test_unfinished_srt_audio_keeps_the_old_file(monkeypatch, tmp_path, error):
     no_trim(monkeypatch)
+    no_nltk(monkeypatch)
     srt = write_srt(tmp_path)
     output = tmp_path / "out.wav"
     output.write_bytes(b"old export")
