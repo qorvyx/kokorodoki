@@ -49,8 +49,8 @@ Third subtitle entry.
 
 ## Example Files
 
-- `test_subtitle.srt` - Simple 5-entry example
-- `example_subtitles.srt` - More comprehensive 8-entry demonstration
+- [`examples/example_subtitles.srt`](../examples/example_subtitles.srt) - 8-entry demonstration
+- [`tests/fixtures/test_subtitle.srt`](../tests/fixtures/test_subtitle.srt) - Simple 5-entry example, also used by the tests
 
 ## Technical Details
 

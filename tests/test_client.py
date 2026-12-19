@@ -3,8 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from client import message_size_error, settings_commands
-from config import MAX_IMAGE_BYTES, MAX_TEXT_BYTES
+from kokorodoki.client import message_size_error, settings_commands
+from kokorodoki.config import MAX_IMAGE_BYTES, MAX_TEXT_BYTES
 
 SRC = Path(__file__).resolve().parent.parent / "src"
 
@@ -25,7 +25,7 @@ def test_settings_commands_only_requested():
 
 def test_client_does_not_import_nltk():
     env = {**os.environ, "PYTHONPATH": str(SRC)}
-    code = "import sys, client; sys.exit('nltk' in sys.modules)"
+    code = "import sys, kokorodoki.client; sys.exit('nltk' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], env=env).returncode == 0
 
 

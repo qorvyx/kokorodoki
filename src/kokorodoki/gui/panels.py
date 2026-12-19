@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gui_core import (
+from kokorodoki.gui.core import (
     ENGINES,
     MAP_MODES,
     SHORTCUTS,
@@ -25,7 +25,7 @@ from gui_core import (
     voice_groups,
     voice_name,
 )
-from gui_widgets import (
+from kokorodoki.gui.widgets import (
     Avatar,
     ComboBox,
     Icons,
@@ -38,7 +38,7 @@ from gui_widgets import (
     tool_button,
     transparent,
 )
-from utils import get_language_map, get_voices
+from kokorodoki.languages import get_language_map, get_voices
 
 SOURCE_URL = "https://github.com/qorvyx/kokorodoki"
 ISSUES_URL = "https://github.com/qorvyx/kokorodoki/issues"

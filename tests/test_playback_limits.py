@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-import models
-from models import (
+import kokorodoki.player as player_mod
+from kokorodoki.player import (
     MAX_QUEUED_CHUNKS,
     TimedWriter,
     TTSPlayer,
@@ -72,7 +72,7 @@ def make_player(pipeline=None):
 
 def no_trim(monkeypatch):
     monkeypatch.setattr(
-        models.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
+        player_mod.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
     )
 
 
@@ -84,7 +84,7 @@ def no_nltk(monkeypatch):
         assert not lines
         return [text]
 
-    monkeypatch.setattr(models, "split_text_to_sentences", split)
+    monkeypatch.setattr(player_mod, "split_text_to_sentences", split)
 
 
 def test_put_unless_stopped_gives_up_when_stopped():
@@ -129,7 +129,7 @@ def test_generation_waits_for_playback(monkeypatch):
 
 
 def test_back_history_is_capped(monkeypatch):
-    monkeypatch.setattr(models, "MAX_BACK_CHUNKS", 3)
+    monkeypatch.setattr(player_mod, "MAX_BACK_CHUNKS", 3)
     player = make_player()
 
     def on_play(count):
@@ -246,7 +246,7 @@ def test_voice_of_another_language_switches_the_language(monkeypatch):
     def fake_pipeline(**kwargs):
         return types.SimpleNamespace(model=kwargs["model"], lang=kwargs["lang_code"])
 
-    monkeypatch.setattr(models, "KPipeline", fake_pipeline)
+    monkeypatch.setattr(player_mod, "KPipeline", fake_pipeline)
     player = make_player(types.SimpleNamespace(model=object()))
     assert player.change_voice("bf_emma", None)
     assert player.language == "b"
@@ -258,7 +258,7 @@ def test_failed_language_switch_keeps_the_voice(monkeypatch):
     def broken_pipeline(**kwargs):
         raise RuntimeError("missing japanese extra")
 
-    monkeypatch.setattr(models, "KPipeline", broken_pipeline)
+    monkeypatch.setattr(player_mod, "KPipeline", broken_pipeline)
     player = make_player(types.SimpleNamespace(model=object()))
     try:
         player.change_voice("jf_alpha", None)
@@ -356,7 +356,7 @@ def test_audio_file_is_mono(monkeypatch, tmp_path):
     output = tmp_path / "out.wav"
     assert player.generate_audio_file(["One.", "Two."], output_file=str(output))
     audio, rate = sf.read(output)
-    assert rate == models.SAMPLE_RATE
+    assert rate == player_mod.SAMPLE_RATE
     assert audio.ndim == 1 and len(audio) == 20
 
 
@@ -380,7 +380,7 @@ def test_srt_audio_is_timed(monkeypatch, tmp_path):
     output = tmp_path / "out.wav"
     assert player.generate_srt_timed_audio(str(srt), output_file=str(output))
     audio, _ = sf.read(output)
-    rate = models.SAMPLE_RATE
+    rate = player_mod.SAMPLE_RATE
     assert audio.ndim == 1 and len(audio) == rate
     assert audio[:10].all() and not audio[10 : rate // 2].any()
     assert audio[rate // 2 : rate // 2 + 10].all()
@@ -606,7 +606,7 @@ def test_back_remakes_chunks_from_an_older_voice(monkeypatch):
 
 def test_back_replays_chunks_still_in_the_current_voice():
     player = make_player()
-    info = models.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart")
+    info = player_mod.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart")
 
     def on_play(count):
         if count == 2:
@@ -623,7 +623,7 @@ def test_back_replays_chunks_still_in_the_current_voice():
 
 
 def make_session(sentences):
-    return models.Session(
+    return player_mod.Session(
         sentences, threading.Event(), queue.Queue(maxsize=8), {"error": None}
     )
 
@@ -632,13 +632,13 @@ def test_a_replaced_generation_end_does_not_end_the_playback():
     player = make_player()
     session = make_session(["One.", "Two."])
     session.generation = 1
-    old = models.ChunkInfo(0, [], 0.1, 1.0, generation=0, voice="af_heart")
-    new = models.ChunkInfo(0, [], 0.1, 1.0, generation=1, voice="af_bella")
+    old = player_mod.ChunkInfo(0, [], 0.1, 1.0, generation=0, voice="af_heart")
+    new = player_mod.ChunkInfo(0, [], 0.1, 1.0, generation=1, voice="af_bella")
     for item in (
         (0, np.full(1, 0), old),
-        models.GenerationEnd(0),
+        player_mod.GenerationEnd(0),
         (1, np.full(1, 1), new),
-        models.GenerationEnd(1),
+        player_mod.GenerationEnd(1),
     ):
         session.audio_queue.put(item)
     player.play_audio(
@@ -655,7 +655,7 @@ def test_a_chunk_taken_before_regenerate_is_read_on_from(monkeypatch):
     pipeline = FakePipeline()
     player = make_player(pipeline)
     session = player.session = make_session(["One.", "Two.", "Three."])
-    info = models.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart", word_count=1)
+    info = player_mod.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart", word_count=1)
     assert player._take(session, (1, np.ones(1), info))
     assert player.regenerate()
     assert player.wait_until_idle(5)
@@ -669,7 +669,7 @@ def test_a_chunk_taken_after_regenerate_is_dropped(monkeypatch):
     session = player.session = make_session(["One.", "Two."])
     session.playing = 0
     assert player.regenerate()
-    info = models.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart", word_count=1)
+    info = player_mod.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart", word_count=1)
     # Dequeued from the old generation: made again by the new one instead
     assert not player._take(session, (1, np.ones(1), info))
     assert session.playing == 0
@@ -682,7 +682,7 @@ def test_regenerate_empties_the_queue_at_once(monkeypatch):
     player = make_player(FakePipeline())
     session = player.session = make_session(["One.", "Two."])
     session.gen_stop.set()
-    session.audio_queue.put(models.GenerationEnd(0))
+    session.audio_queue.put(player_mod.GenerationEnd(0))
     hold = threading.Event()
     monkeypatch.setattr(player, "generate_audio", lambda *a, **k: hold.wait(5))
     assert player.regenerate()
@@ -693,7 +693,7 @@ def test_regenerate_empties_the_queue_at_once(monkeypatch):
 
 def test_back_after_a_language_change_replays_the_old_audio():
     player = make_player()
-    info = models.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart")
+    info = player_mod.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart")
     player.voice = "af_bella"
     assert player._stale((0, np.ones(1), info))
     player.language, player.voice = "b", "bf_emma"

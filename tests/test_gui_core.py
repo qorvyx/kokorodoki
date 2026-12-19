@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from gui_core import (
+from kokorodoki.gui.core import (
     CHARS_PER_SECOND,
     ENGINES,
     SHORTCUTS,
@@ -34,7 +34,7 @@ from gui_core import (
     voice_groups,
     voice_name,
 )
-from gui_style import build_stylesheet
+from kokorodoki.gui.style import build_stylesheet
 
 
 def test_old_theme_numbers_map_to_evening_and_morning():
@@ -284,7 +284,7 @@ def test_speaking_rate_is_smoothed_and_drops_outliers():
 
 
 def test_word_spans_keep_hyphenated_words_whole():
-    from gui_core import word_at, word_spans
+    from kokorodoki.gui.core import word_at, word_spans
 
     text = "I will my-\nself go."
     spans = word_spans(text)
@@ -295,7 +295,7 @@ def test_word_spans_keep_hyphenated_words_whole():
 
 
 def test_align_words_matches_spoken_to_shown():
-    from gui_core import align_words
+    from kokorodoki.gui.core import align_words
 
     shown = ["“Hello,", "my-\nself", "9)", "world!"]
     assert align_words(shown, ["Hello", ",", "myself", "world", "!"]) == [0, 0, 1, 3, 3]
@@ -304,7 +304,7 @@ def test_align_words_matches_spoken_to_shown():
 
 
 def test_timed_word():
-    from gui_core import timed_word
+    from kokorodoki.gui.core import timed_word
 
     times = [(0.0, 0.4), (0.5, 0.9)]
     assert timed_word(times, 0.45) == 0
@@ -313,7 +313,7 @@ def test_timed_word():
 
 
 def test_sentence_weights_follow_time():
-    from gui_core import sentence_weights
+    from kokorodoki.gui.core import sentence_weights
 
     assert sentence_weights([30, 15], {}, rate=15.0) == [2.0, 1.0]
     # A sentence already heard counts with its real time
@@ -322,7 +322,7 @@ def test_sentence_weights_follow_time():
 
 
 def test_short_error_has_no_details():
-    from gui_core import error_banner, short_error
+    from kokorodoki.gui.core import error_banner, short_error
 
     oom = "CUDA out of memory. Tried to allocate 2.00 GiB (GPU 0; 3.8 GiB total)\nTrace"
     assert short_error(oom) == "out of memory"

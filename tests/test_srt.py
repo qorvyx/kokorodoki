@@ -2,9 +2,9 @@ from pathlib import Path
 
 import pytest
 
-from utils import SRTEntry, parse_srt_file, parse_srt_timestamp
+from kokorodoki.srt import SRTEntry, parse_srt_file, parse_srt_timestamp
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 @pytest.mark.parametrize(
@@ -21,7 +21,7 @@ def test_parse_srt_timestamp(timestamp, seconds):
 
 
 def test_parse_example_file():
-    entries = parse_srt_file(str(REPO_ROOT / "test_subtitle.srt"))
+    entries = parse_srt_file(str(FIXTURES / "test_subtitle.srt"))
 
     assert len(entries) == 5
     assert entries[0] == SRTEntry(

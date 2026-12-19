@@ -2,7 +2,7 @@ import argparse
 import sys
 from dataclasses import dataclass
 
-from config import (
+from kokorodoki.config import (
     DEFAULT_LANGUAGE,
     DEFAULT_MAX_MEMORY,
     DEFAULT_SPEED,
@@ -13,16 +13,14 @@ from config import (
     console,
     get_version,
 )
-from gui_core import parse_theme
-from utils import (
+from kokorodoki.console import (
     display_languages,
     display_themes,
     display_voices,
-    get_default_voice,
-    get_language_map,
-    get_voices,
     save_history,
 )
+from kokorodoki.gui.core import parse_theme
+from kokorodoki.languages import get_default_voice, get_language_map, get_voices
 
 
 @dataclass

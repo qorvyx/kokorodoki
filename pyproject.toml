@@ -76,9 +76,9 @@ torchaudio = [
 ]
 
 [project.scripts]
-kokorodoki = "main:main"
-doki = "client:main"
-kokorodoki-install-service = "install_service:install_service"
+kokorodoki = "kokorodoki.main:main"
+doki = "kokorodoki.client:main"
+kokorodoki-install-service = "kokorodoki.service:install_service"
 
 [build-system]
 requires = ["hatchling"]
@@ -88,10 +88,7 @@ build-backend = "hatchling.build"
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
-only-include = ["src"]
-
-[tool.hatch.build.targets.wheel.sources]
-"src" = ""
+packages = ["src/kokorodoki"]
 
 [tool.ruff]
 target-version = "py312"
@@ -104,7 +101,7 @@ ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
 # Kokoro is loaded behind a spinner before the remaining imports
-"src/run.py" = ["E402"]
+"src/kokorodoki/run.py" = ["E402"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

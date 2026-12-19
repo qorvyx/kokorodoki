@@ -7,7 +7,7 @@ import threading
 import time
 import warnings
 
-from config import (
+from kokorodoki.config import (
     BIND_HOST,
     CLIENT_TIMEOUT,
     DEFAULT_MAX_MEMORY,
@@ -48,36 +48,32 @@ console.print("[bold green]Kokoro initialized!")
 
 import nltk
 
-from input_hander import Args, get_input
-from models import TTSPlayer
-from utils import (
-    MessageTooLarge,
-    OcrJob,
-    OcrReader,
-    OcrResult,
-    check_image,
+from kokorodoki.args import Args, get_input
+from kokorodoki.console import (
     clear_history,
     display_help,
     display_languages,
     display_status,
     display_voices,
     format_status,
-    get_language_map,
-    get_rss_mb,
-    get_voices,
+)
+from kokorodoki.languages import get_language_map, get_voices
+from kokorodoki.memory import get_rss_mb, over_memory_limit, restart_argv
+from kokorodoki.ocr import OcrJob, OcrReader, OcrResult, ocr_text
+from kokorodoki.player import TTSPlayer
+from kokorodoki.protocol import (
+    MessageTooLarge,
+    check_image,
     is_address_in_use,
     is_client_message,
     is_command_message,
     is_spoken_text,
     is_transient_accept_error,
-    ocr_text,
-    over_memory_limit,
     put_if_room,
     read_client_message,
-    restart_argv,
     run_command_lines,
-    split_text_to_sentences,
 )
+from kokorodoki.text import split_text_to_sentences
 
 # Seconds to wait before accepting again after a passing accept() error
 ACCEPT_RETRY_DELAY = 0.5
@@ -209,6 +205,9 @@ def restart_daemon(server_socket: socket.socket, player: TTSPlayer) -> None:
     server_socket.close()
     sys.stdout.flush()
     argv = restart_argv(sys.argv, player.language, player.voice, player.speed)
+    if os.path.basename(argv[0]) == "__main__.py":
+        # Started with python -m kokorodoki (the Docker image does this)
+        argv = ["-m", "kokorodoki", *argv[1:]]
     os.execv(sys.executable, [sys.executable, *argv])
 
 

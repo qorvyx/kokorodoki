@@ -13,14 +13,17 @@ if platform.system() == "Windows":
     except ImportError:
         pyperclip = None
 
-from config import DEFAULT_LANGUAGE, HOST, MAX_SPEED, MIN_SPEED, PORT, get_version
-from utils import (
-    display_languages,
-    display_voices,
-    get_language_map,
-    get_voices,
-    message_limit,
+from kokorodoki.config import (
+    DEFAULT_LANGUAGE,
+    HOST,
+    MAX_SPEED,
+    MIN_SPEED,
+    PORT,
+    get_version,
 )
+from kokorodoki.console import display_languages, display_voices
+from kokorodoki.languages import get_language_map, get_voices
+from kokorodoki.protocol import message_limit
 
 
 class Action(Enum):

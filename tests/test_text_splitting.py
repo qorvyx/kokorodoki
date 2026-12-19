@@ -1,8 +1,8 @@
 import pytest
 
-from utils import (
+from kokorodoki.languages import get_default_voice
+from kokorodoki.text import (
     MAX_SENTENCE_LEN_NO_SPACES,
-    get_default_voice,
     split_by_words,
     split_long_sentence,
     split_text_to_sentences,

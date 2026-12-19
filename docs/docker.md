@@ -50,6 +50,7 @@ docker run --rm --runtime=nvidia --device=nvidia.com/gpu=all ubuntu nvidia-smi
 
 ## Docker Compose Configuration
 
+Run the commands below from the repository's `docker/` directory (`cd docker`).
 Depending on whether you applied the NVML fix mentioned above:
 
 * **If you applied the fix**:
@@ -109,7 +110,7 @@ docker compose build kdoki_daemon
 ./run.sh kdoki_daemon
 ```
 
-You can send clipboard content to the daemon using `src/client.py` (port `6155`).
+You can send clipboard content to the daemon with the `doki` client (port `6155`).
 The port is published on `127.0.0.1` only: the daemon has no authentication, so it
 must not be reachable from the network.
 
@@ -123,8 +124,9 @@ Example:
 2. Run:
    ```bash
    source mvenv/bin/activate
-   python3 src/client.py --port 6155
-   python3 src/client.py -h
+   cd ..  # the repository root
+   PYTHONPATH=src python3 -m kokorodoki.client --port 6155
+   PYTHONPATH=src python3 -m kokorodoki.client -h
    ```
 
 ### Generate an Audio File from Text

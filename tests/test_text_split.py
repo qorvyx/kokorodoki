@@ -3,7 +3,12 @@
 import sys
 import types
 
-from utils import chunk_words, line_blocks, split_text_to_sentences, spoken_text
+from kokorodoki.text import (
+    chunk_words,
+    line_blocks,
+    split_text_to_sentences,
+    spoken_text,
+)
 
 
 def test_blank_lines_always_end_a_sentence():

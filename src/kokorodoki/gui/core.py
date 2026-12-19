@@ -10,7 +10,7 @@ import re
 from bisect import bisect_right
 from dataclasses import dataclass
 
-from config import IMAGE_EXTENSIONS
+from kokorodoki.config import IMAGE_EXTENSIONS
 
 # Colour tokens per theme (see the design notes). All solid hex values, so Qt
 # never has to blend them; "map-read" is accent mixed 45% into line.

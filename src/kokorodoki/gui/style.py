@@ -4,7 +4,7 @@ Pure string building, so it needs no Qt to import or test. Sizes follow the
 design notes: controls round 10, sheets 16, chips and the play button fully.
 """
 
-from gui_core import mix
+from kokorodoki.gui.core import mix
 
 TEMPLATE = """
 QWidget {{ color: {ink}; font-family: "{ui_font}"; font-size: 14px; }}

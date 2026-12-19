@@ -2,16 +2,14 @@ import sys
 import threading
 import types
 
-import utils
-from utils import (
-    OcrReader,
-    get_easyocr_languages,
-    ocr_needs_load,
+import kokorodoki.ocr as ocr_mod
+from kokorodoki.memory import (
     over_memory_limit,
     parse_rss_mb,
     release_memory,
     restart_argv,
 )
+from kokorodoki.ocr import OcrReader, get_easyocr_languages, ocr_needs_load
 
 STATUS = """Name:\tpython
 VmPeak:\t 4000000 kB
@@ -117,7 +115,7 @@ def test_ocr_reader_retries_after_failed_load(monkeypatch):
     except RuntimeError:
         pass
     assert reader._reader is None
-    assert utils.ocr_needs_load(reader._loaded, reader.languages)
+    assert ocr_mod.ocr_needs_load(reader._loaded, reader.languages)
     assert built == [["en"]]
 
 
@@ -229,7 +227,7 @@ def test_ocr_text_keeps_lines_and_paragraphs():
         (box(100, 32), "9)", 0.1),
         (box(0, 100), "Next", 0.9),
     ]
-    assert utils.ocr_text(results) == "my room\nself.\n\nNext"
+    assert ocr_mod.ocr_text(results) == "my room\nself.\n\nNext"
 
 
 def test_ocr_text_drops_a_small_unsure_mark_beside_words():
@@ -245,4 +243,4 @@ def test_ocr_text_drops_a_small_unsure_mark_beside_words():
         (box(0, 800, 60), "Page", 0.9),
         (box(60, 810, 24), "16", 0.98),
     ]
-    assert utils.ocr_text(results) == "self: Freida\nPage 16"
+    assert ocr_mod.ocr_text(results) == "self: Freida\nPage 16"

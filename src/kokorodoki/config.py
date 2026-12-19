@@ -74,7 +74,7 @@ def get_version() -> str:
         # Running from source without installing (the Docker image does this)
         import tomllib
 
-        pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
         try:
             with open(pyproject, "rb") as f:
                 return tomllib.load(f)["project"]["version"]

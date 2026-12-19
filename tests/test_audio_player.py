@@ -6,14 +6,15 @@ import types
 import numpy as np
 import pytest
 
-import models
-from models import (
+import kokorodoki.audio as audio_mod
+import kokorodoki.player as player_mod
+from kokorodoki.audio import (
     AudioDeviceError,
     AudioPlayer,
-    TTSPlayer,
     preroll_frames,
     probe_failure,
 )
+from kokorodoki.player import TTSPlayer
 
 
 class FakePortAudioError(Exception):
@@ -69,10 +70,10 @@ def fake_sd(monkeypatch):
     sd._terminate = _terminate
     sd.OutputStream = output_stream
     monkeypatch.setitem(sys.modules, "sounddevice", sd)
-    monkeypatch.setattr(models, "TERMINATE_PORTAUDIO_ON_IDLE", True)
-    monkeypatch.setattr(models, "PROBE_OUTPUT_DEVICE", True)
-    monkeypatch.setattr(models, "_device_checked", False)
-    monkeypatch.setattr(models, "STREAM_PREROLL", 0)
+    monkeypatch.setattr(audio_mod, "TERMINATE_PORTAUDIO_ON_IDLE", True)
+    monkeypatch.setattr(audio_mod, "PROBE_OUTPUT_DEVICE", True)
+    monkeypatch.setattr(audio_mod, "_device_checked", False)
+    monkeypatch.setattr(audio_mod, "STREAM_PREROLL", 0)
     sd.probes = []
 
     def probe():
@@ -80,7 +81,7 @@ def fake_sd(monkeypatch):
         return sd.probe_reason
 
     sd.probe_reason = None
-    monkeypatch.setattr(models, "probe_output_device", probe)
+    monkeypatch.setattr(audio_mod, "probe_output_device", probe)
     monkeypatch.setattr(FakeStream, "fail_start", False)
     return sd
 
@@ -179,7 +180,7 @@ def test_failed_start_is_not_cached(fake_sd):
 
 
 def test_portaudio_kept_when_terminate_disabled(fake_sd, monkeypatch):
-    monkeypatch.setattr(models, "TERMINATE_PORTAUDIO_ON_IDLE", False)
+    monkeypatch.setattr(audio_mod, "TERMINATE_PORTAUDIO_ON_IDLE", False)
     player = AudioPlayer(24000, idle_delay=0.05)
     player.play(np.zeros(10))
     player.close()
@@ -211,7 +212,7 @@ def test_preroll_frames():
 
 
 def test_first_clip_of_new_stream_gets_preroll(fake_sd, monkeypatch):
-    monkeypatch.setattr(models, "STREAM_PREROLL", 1.0)
+    monkeypatch.setattr(audio_mod, "STREAM_PREROLL", 1.0)
     player = AudioPlayer(1000, idle_delay=0.05)
     player.acquire()
     player.play(np.ones(4))
@@ -227,7 +228,7 @@ def test_first_clip_of_new_stream_gets_preroll(fake_sd, monkeypatch):
 
 
 def test_preroll_counts_time_the_stream_was_open(fake_sd, monkeypatch):
-    monkeypatch.setattr(models, "STREAM_PREROLL", 0.05)
+    monkeypatch.setattr(audio_mod, "STREAM_PREROLL", 0.05)
     player = AudioPlayer(1000, idle_delay=0.05)
     player.acquire()
     player.open()
@@ -263,7 +264,7 @@ def test_pause_and_resume_before_first_playback():
 def test_play_audio_reports_each_chunk_sentence(fake_sd):
     player = make_tts_player()
     stop = threading.Event()
-    audio_queue = models.queue.Queue()
+    audio_queue = player_mod.queue.Queue()
     audio_queue.put((3, np.zeros(10, dtype=np.float32)))
     started = []
 
@@ -303,7 +304,7 @@ def test_failed_language_load_keeps_current_language(monkeypatch):
     def broken_pipeline(**kwargs):
         raise RuntimeError("missing japanese extra")
 
-    monkeypatch.setattr(models, "KPipeline", broken_pipeline)
+    monkeypatch.setattr(player_mod, "KPipeline", broken_pipeline)
     pipeline = types.SimpleNamespace(model=object())
     player = make_tts_player()
     player.pipeline = pipeline
@@ -321,7 +322,7 @@ def test_language_change_reuses_the_loaded_model(monkeypatch):
         calls.append(kwargs)
         return types.SimpleNamespace(model=kwargs["model"])
 
-    monkeypatch.setattr(models, "KPipeline", fake_pipeline)
+    monkeypatch.setattr(player_mod, "KPipeline", fake_pipeline)
     model = object()
     player = make_tts_player()
     player.pipeline = types.SimpleNamespace(model=model)
@@ -348,16 +349,16 @@ def test_probe_reports_a_crashed_child(monkeypatch):
     def run(*args, **kwargs):
         return subprocess.CompletedProcess(args, -11, "", "")
 
-    monkeypatch.setattr(models.subprocess, "run", run)
-    assert models.probe_output_device() == "audio system crashed with signal 11"
+    monkeypatch.setattr(audio_mod.subprocess, "run", run)
+    assert audio_mod.probe_output_device() == "audio system crashed with signal 11"
 
 
 def test_slow_probe_still_tries_to_play(monkeypatch):
     def run(*args, **kwargs):
         raise subprocess.TimeoutExpired(args, kwargs["timeout"])
 
-    monkeypatch.setattr(models.subprocess, "run", run)
-    assert models.probe_output_device() is None
+    monkeypatch.setattr(audio_mod.subprocess, "run", run)
+    assert audio_mod.probe_output_device() is None
 
 
 def test_failed_probe_never_initializes_portaudio(fake_sd):
@@ -444,8 +445,8 @@ def test_probe_runs_in_its_own_session(monkeypatch):
         calls.append(kwargs)
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    monkeypatch.setattr(models.subprocess, "run", run)
-    assert models.probe_output_device() is None
+    monkeypatch.setattr(audio_mod.subprocess, "run", run)
+    assert audio_mod.probe_output_device() is None
     assert calls[0]["start_new_session"] is True
 
 
@@ -462,7 +463,7 @@ def test_portaudio_init_error_is_reported(fake_sd):
 
 
 def test_sounddevice_import_error_is_reported(monkeypatch):
-    monkeypatch.setattr(models, "PROBE_OUTPUT_DEVICE", False)
+    monkeypatch.setattr(audio_mod, "PROBE_OUTPUT_DEVICE", False)
     # A None entry makes the import fail; use a real error type instead
     monkeypatch.delitem(sys.modules, "sounddevice", raising=False)
     real_import = __import__
@@ -490,7 +491,7 @@ def test_playback_error_stops_generation(fake_sd, monkeypatch):
 
     monkeypatch.setattr(fake_sd, "OutputStream", broken_stream)
     monkeypatch.setattr(
-        models.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
+        player_mod.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
     )
     player = make_tts_player()
     player.pipeline = FakePipeline()
@@ -502,7 +503,7 @@ def test_playback_error_stops_generation(fake_sd, monkeypatch):
 
 def test_overlapping_old_playback_does_not_fail_new_speak(fake_sd, monkeypatch):
     monkeypatch.setattr(
-        models.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
+        player_mod.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
     )
     player = make_tts_player()
     player.pipeline = FakePipeline()

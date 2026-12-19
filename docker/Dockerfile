@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /root/.local/bin
 
 # Install the dependencies first so code changes don't reinstall them
-COPY requirements.txt kdoki/requirements.txt
+COPY docker/requirements.txt kdoki/requirements.txt
 
 WORKDIR /root/.venvs
 RUN python3.12 -m venv kdvenv
@@ -28,7 +28,10 @@ RUN /bin/bash -c "source kdvenv/bin/activate && pip install --no-cache-dir --upg
 
 COPY . /root/.local/bin/kdoki
 
-RUN /root/.venvs/kdvenv/bin/python3.12 /root/.local/bin/kdoki/src/main.py --setup
+# Run the package from source; the dependencies are already in the venv
+ENV PYTHONPATH=/root/.local/bin/kdoki/src
+
+RUN /root/.venvs/kdvenv/bin/python3.12 -m kokorodoki --setup
 
 # Print logs as they happen (docker logs shows nothing from the daemon otherwise)
 ENV PYTHONUNBUFFERED=1

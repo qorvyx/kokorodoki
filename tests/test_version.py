@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-import config
+from kokorodoki import config
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
@@ -29,8 +29,8 @@ def test_get_version_falls_back_to_pyproject(monkeypatch):
 @pytest.mark.parametrize(
     "call",
     [
-        "import main; sys.argv = ['kokorodoki', '--version']; main.main()",
-        "import client; sys.argv = ['doki', '--version']; client.main()",
+        "from kokorodoki import main; sys.argv = ['kokorodoki', '--version']; main.main()",
+        "from kokorodoki import client; sys.argv = ['doki', '--version']; client.main()",
     ],
 )
 def test_version_flag_skips_heavy_imports(call):

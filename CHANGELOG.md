@@ -5,6 +5,16 @@ All notable changes to kokorodoki are listed here. The format follows
 [Semantic Versioning](https://semver.org/) (still `0.x`: minor versions add features,
 patch versions only fix bugs).
 
+## [Unreleased]
+
+### Changed
+- The code is now a `kokorodoki` package (`src/kokorodoki/`, GUI in
+  `kokorodoki.gui`), and `python -m kokorodoki` works. The commands stay the same; a
+  source checkout needs `uv sync` once so they point at the new modules.
+- Docs moved to `docs/` (`windows.md`, `srt.md`, `docker.md`, `releasing.md`), sample
+  files to `examples/`, the `uv run` wrapper scripts to `scripts/`, and the Docker
+  image's `requirements.txt` to `docker/`.
+
 ## [0.2.0] - 2026-12-19
 
 Everything since 0.1.0: the review fixes and the new Qt GUI.

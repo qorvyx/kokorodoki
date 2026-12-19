@@ -16,7 +16,7 @@ from PySide6.QtCore import QEvent, QSettings, Qt  # noqa: E402
 from PySide6.QtGui import QKeyEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMenu  # noqa: E402
 
-import gui  # noqa: E402
+import kokorodoki.gui.window as gui  # noqa: E402
 
 TEXT = "The first sentence. The second one! A third?\n\nThe fourth, after a gap."
 
@@ -326,7 +326,7 @@ def test_a_click_after_a_language_change_reads_the_clicked_sentence(
 
 
 def test_the_spoken_word_is_highlighted(window):
-    from utils import ChunkInfo
+    from kokorodoki.text import ChunkInfo
 
     load(window)
     window.play_pause()
@@ -414,7 +414,7 @@ def test_the_gpu_fallback_is_shown(window):
 
 
 def test_the_time_bar_shows_elapsed_and_total_time(window):
-    from utils import ChunkInfo
+    from kokorodoki.text import ChunkInfo
 
     load(window)
     assert window.time_bar.isVisible() and not window.map.isVisible()
@@ -584,7 +584,7 @@ def test_no_spinner_while_kokoro_loads(window, monkeypatch):
 
     # A stand-in for run, which loads Kokoro when imported
     fake_run = types.SimpleNamespace(load_pipeline=load_pipeline)
-    monkeypatch.setitem(sys.modules, "run", fake_run)
+    monkeypatch.setitem(sys.modules, "kokorodoki.run", fake_run)
     window.load_engine()
     assert not window.spinner.active
     assert window.status_text.text() == "Loading Kokoro…"

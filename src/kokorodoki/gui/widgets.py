@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gui_core import (
+from kokorodoki.gui.core import (
     THEMES,
     format_clock,
     map_segments,
@@ -52,7 +52,7 @@ from gui_core import (
     reading_padding,
     segment_at,
 )
-from gui_icons import icon_svg, mark_svg
+from kokorodoki.gui.icons import icon_svg, mark_svg
 
 # Tokens of the theme being drawn; the window updates it, painted widgets read it
 TOKENS: dict[str, str] = dict(THEMES["evening"])

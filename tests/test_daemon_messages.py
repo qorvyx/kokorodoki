@@ -7,11 +7,10 @@ import time
 
 import pytest
 
-import utils
-from utils import (
+import kokorodoki.protocol as protocol
+from kokorodoki.ocr import OcrJob, OcrResult
+from kokorodoki.protocol import (
     MessageTooLarge,
-    OcrJob,
-    OcrResult,
     check_image,
     is_address_in_use,
     is_client_message,
@@ -86,7 +85,7 @@ def test_images_and_commands_are_not_spoken_text(data):
 
 
 def test_read_client_message_rejects_oversized_text(monkeypatch):
-    monkeypatch.setattr(utils, "MAX_TEXT_BYTES", 100)
+    monkeypatch.setattr(protocol, "MAX_TEXT_BYTES", 100)
     server, client = socket.socketpair()
     with server, client:
         client.sendall(b"TEXT:" + b"a" * 200)
@@ -96,8 +95,8 @@ def test_read_client_message_rejects_oversized_text(monkeypatch):
 
 
 def test_read_client_message_allows_larger_images(monkeypatch):
-    monkeypatch.setattr(utils, "MAX_TEXT_BYTES", 100)
-    monkeypatch.setattr(utils, "MAX_IMAGE_BYTES", 1000)
+    monkeypatch.setattr(protocol, "MAX_TEXT_BYTES", 100)
+    monkeypatch.setattr(protocol, "MAX_IMAGE_BYTES", 1000)
     data = b"IMAGE:" + b"\x00" * 500
     server, client = socket.socketpair()
     with server, client:
@@ -107,8 +106,8 @@ def test_read_client_message_allows_larger_images(monkeypatch):
 
 
 def test_message_limit_by_type(monkeypatch):
-    monkeypatch.setattr(utils, "MAX_TEXT_BYTES", 10)
-    monkeypatch.setattr(utils, "MAX_IMAGE_BYTES", 20)
+    monkeypatch.setattr(protocol, "MAX_TEXT_BYTES", 10)
+    monkeypatch.setattr(protocol, "MAX_IMAGE_BYTES", 20)
     assert message_limit(b"IMAGE:") == 20
     assert message_limit(b"TEXT:a") == 10
     assert message_limit(b"!stop") == 10

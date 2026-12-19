@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import (
+from kokorodoki.config import (
     IMAGE_EXTENSIONS,
     MAX_SPEED,
     MIN_SPEED,
@@ -58,7 +58,7 @@ from config import (
     WINDOW_SIZE,
     get_version,
 )
-from gui_core import (
+from kokorodoki.gui.core import (
     DEFAULT_MAP_MODE,
     DEFAULT_TEXT_SIZE,
     MAP_MODES,
@@ -94,9 +94,9 @@ from gui_core import (
     word_at,
     word_spans,
 )
-from gui_panels import SettingsView, VoiceSheet
-from gui_style import build_stylesheet
-from gui_widgets import (
+from kokorodoki.gui.panels import SettingsView, VoiceSheet
+from kokorodoki.gui.style import build_stylesheet
+from kokorodoki.gui.widgets import (
     TOKENS,
     Avatar,
     Banner,
@@ -117,18 +117,16 @@ from gui_widgets import (
     tool_button,
     transparent,
 )
-from utils import (
-    OcrReader,
-    check_image,
-    get_language_map,
-    ocr_text,
-    parse_srt_file,
-    split_text_to_sentences,
-)
+from kokorodoki.languages import get_language_map
+from kokorodoki.ocr import OcrReader, ocr_text
+from kokorodoki.protocol import check_image
+from kokorodoki.srt import parse_srt_file
+from kokorodoki.text import split_text_to_sentences
 
 # Bundled fonts (Literata, Atkinson Hyperlegible Next; SIL OFL 1.1, with their
 # licence files) are loaded from here when present, else system fonts are used
-FONT_DIR = Path(__file__).resolve().parent / "fonts"
+ASSETS = Path(__file__).resolve().parent / "assets"
+FONT_DIR = ASSETS / "fonts"
 EMPTY_TITLE = "Paste something to listen to, or start typing."
 EMPTY_LEAD = (
     "An article, a chapter, subtitles or a screenshot. Everything is read on "
@@ -150,7 +148,7 @@ CLOCK_TICK = 250
 # Milliseconds a speed must hold before the queued audio is made again
 SPEED_REGENERATE_DELAY = 500
 # The app icon, made by the logo work; used when present
-LOGO = Path(__file__).resolve().parent / "logo.svg"
+LOGO = ASSETS / "logo.svg"
 
 
 @dataclass(frozen=True)
@@ -994,10 +992,10 @@ class MainWindow(QMainWindow):
 
     def _load_engine(self) -> None:
         try:
-            import run
+            from kokorodoki import run
 
             pipeline = run.load_pipeline(self.language, self.args.device)
-            from models import TTSPlayer
+            from kokorodoki.player import TTSPlayer
 
             player = TTSPlayer(pipeline, self.language, self.voice, self.speed, False)
         except Exception as e:
