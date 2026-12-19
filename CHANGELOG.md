@@ -5,6 +5,40 @@ All notable changes to kokorodoki are listed here. The format follows
 [Semantic Versioning](https://semver.org/) (still `0.x`: minor versions add features,
 patch versions only fix bugs).
 
+## [Unreleased]
+
+### Changed
+- The GUI is rebuilt with Qt (PySide6) as a read-along window. The sentence being
+  read sits on a soft band with a marker in the margin, text already read fades, and
+  the view follows the voice; scroll away and "Back to sentence N" brings you back.
+  A time bar above the controls shows elapsed and estimated total time; click or drag
+  it to read from that point. Settings can switch it to one segment per sentence.
+- Click a sentence, or a point of the time bar, to read from there.
+- The window opens at once and shows "Loading voice…" while the model loads.
+- A voice sheet (the voice chip, or `V`) picks the language and voice, with a search.
+- Two themes, Evening (dark, the default) and Morning (light), plus "Match the
+  system". `--theme` takes `evening`, `morning` or `system`; the old numbers still
+  work (1-4 Evening, 5-7 Morning).
+- Settings (`Ctrl+,`): theme, text size, fade text already read, follow the voice
+  (all remembered), shortcuts and About with the version.
+- New shortcuts: `S` stop, `[`/`]` slower/faster, `E`/`Esc` edit the text or stop
+  editing, `V` voice, `F` back to the current sentence, `Ctrl+Shift+O` read an image,
+  `Ctrl+Shift+V` paste and replace, `Ctrl+Shift+L` switch theme, `Ctrl+Q` quit.
+- Errors such as "No sound output found" show in a banner with "Try again".
+- Files and images can be dropped on the window, and an image on the clipboard is
+  read with OCR when pasted.
+- CustomTkinter and Tk are no longer needed (`python3-tk` can be removed).
+
+### Fixed
+- The GUI no longer freezes on large texts: sentences are found in one pass, off the
+  window's thread.
+- Space resumes after a pause instead of typing a space; the text stays locked while
+  paused until `E` unlocks it.
+- Reading text from an image with a non-ASCII path works on Windows.
+- `.srt` files opened in the GUI are read without their numbers and timestamps, and
+  the file dialog lists every image type OCR accepts.
+- Closing the window while reading no longer waits for the playback to end.
+
 ## [0.2.0] - Unreleased
 
 Everything since 0.1.0, up to the review fixes.

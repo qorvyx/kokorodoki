@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo-banner.svg" alt="kokorodoki logo" width="420">
+</p>
+
 # KokoroDoki: Real-Time Text-to-Speech (TTS)
 
 **KokoroDoki** is a real-time Text-to-Speech application supporting multiple languages and voices. It runs locally on your laptop, utilizing either the CPU or leverage CUDA for GPU acceleration.
@@ -64,7 +68,7 @@ https://github.com/user-attachments/assets/103b6bd0-0010-4c3d-a373-cf4b218a05a0
   An interactive terminal mode with commands to control playback, switch voices/languages, and more.
 
 * **🖥️ GUI Mode**
-  A GUI with dark and light themes, sentence highlighting and keyboard shortcuts.
+  A read-along window (Qt): the sentence being read is highlighted and followed, text already read fades, and a time bar shows where you are. Evening (dark) and Morning (light) themes, keyboard shortcuts, and voice and language pickers.
 
 * **🛠️ Daemon**
   Runs as a background service. Accepts commands/text from client.py.
@@ -112,7 +116,6 @@ Make sure you have the following installed (see below for a guide):
 * **CUDA Toolkit**: [cuda-toolkit](https://developer.nvidia.com/cuda-toolkit)
 * **Audio & Voice Tools**: `portaudio`, `espeak`
 * **Package Manager**: `uv`
-* **Python interface to the Tcl/Tk GUI toolkit**: `python3.12-tkinter`
 * **Clipboard Support (for Daemon Mode)**: `xclip` or `wl-clipboard` for Wayland
 
 ### Setup Instructions
@@ -129,18 +132,19 @@ Make sure you have the following installed (see below for a guide):
 
 ```bash
 sudo apt update && sudo apt install -y \
-  python3.12 python3.12-dev python3.12-tk \
+  python3.12 python3.12-dev \
   portaudio19-dev espeak wl-clipboard
 ```
 
-**Debian 13:** there are no `python3.12*` packages, so install the rest (`portaudio19-dev espeak python3-tk wl-clipboard`) and uv will download Python 3.12 itself.
-That Python's Tk has no font smoothing, so the GUI uses plain fonts. For the polished GUI, use the Docker GUI service or a distro with Python 3.12 (Ubuntu 24.04, Fedora).
+**Debian 13:** there are no `python3.12*` packages, so install the rest (`portaudio19-dev espeak wl-clipboard`) and uv will download Python 3.12 itself.
+
+The GUI uses Qt (PySide6), which uv installs with the rest. A desktop session already has the system libraries Qt needs; on a minimal system, install `libegl1 libxkbcommon0 libfontconfig1` (and `libxcb-cursor0` for X11).
 
 **For Fedora/RHEL/CentOS systems:**
 
 ```bash
 sudo dnf install -y \
-  python3.12 python3.12-devel python3.12-tkinter \
+  python3.12 python3.12-devel \
   portaudio espeak wl-clipboard
 ```
 
@@ -293,7 +297,7 @@ kokorodoki -f subtitles.srt -o timed_audio.wav
 
 * `--list-languages` Show all supported languages.
 * `--list-voices [LANG]` Show all available voices. Optionally filter by language.
-* `--themes` Show available GUI themes.
+* `--themes` Show the GUI themes.
 
 #### Configuration
 
@@ -316,7 +320,7 @@ kokorodoki -f subtitles.srt -o timed_audio.wav
 * `--port` Set the port for daemon mode (default: `5600`).
   The default sits outside 5555–5585 on purpose: the Android `adb` server scans those odd ports for emulators and would hold the daemon's connection open.
 * `--max-memory` Daemon only: restart when idle and above this many MB, with the same settings (default: `3000` on CPU, `0` on GPU; `0` disables). Linux only.
-* `--theme` Set GUI theme: 1-4 dark, 5-7 light (default: dark).
+* `--theme` GUI theme: `evening` (dark), `morning` (light) or `system`. The old numbers still work: 1-4 open Evening, 5-7 Morning. Default: the theme last picked in Settings, else Evening.
 * `--history-off` Disable saving command history.
 * `--verbose`, `-V` Enable verbose output.
 * `--ctrl_c_off`, `-c` Disable Ctrl+C from stopping playback.
@@ -385,9 +389,29 @@ Launch a graphical interface.
 kokorodoki --gui
 ```
 
-Themes: `--theme 1` (dark, default) or `--theme 5` (light). Older numbers still work: 1-4 open dark, 5-7 open light. The ☀/☾ button switches at runtime.
+The window opens at once and loads the voice behind a "Loading voice…" state. Paste or type text, open a `.txt`, `.md` or `.srt` file (subtitles are read without their timestamps), read the text of an image (OCR), or drop a file on the window. While reading, the current sentence is highlighted and kept in view; scroll away and a "Back to sentence N" button brings you back. Click a sentence or a word, or a point of the time bar, to read from there (Settings can switch the time bar to one segment per sentence).
 
-Shortcuts: `Space` play/pause, `←`/`→` back/next sentence, `Ctrl+O` open a file. While typing in the text, press `Esc` first.
+Themes: `--theme evening` (dark, default), `--theme morning` (light) or `--theme system`; the old numbers still work (1-4 Evening, 5-7 Morning). Settings (`Ctrl+,`) has the theme, text size, "Fade text already read" and "Follow the voice"; they are remembered.
+
+Shortcuts:
+
+| Action | Keys |
+| --- | --- |
+| Play or pause | `Space` |
+| Back or next sentence | `←` / `→` |
+| Stop | `S` |
+| Slower or faster | `[` / `]` |
+| Open a file | `Ctrl+O` |
+| Read text from an image | `Ctrl+Shift+O` |
+| Paste and replace the text | `Ctrl+Shift+V` |
+| Edit the text, or stop editing | `E` / `Esc` |
+| Choose a voice | `V` |
+| Back to the current sentence | `F` |
+| Settings | `Ctrl+,` |
+| Switch Evening and Morning | `Ctrl+Shift+L` |
+| Quit | `Ctrl+Q` |
+
+Single keys work while the text is not being edited: while reading or paused the text is locked, and when nothing is playing, press `Esc` to leave the text first.
 
 
 ### 3/4. 🛠️ Daemon Mode (Background Service)
@@ -526,7 +550,7 @@ kokorodoki -f subtitles.srt -l a -v af_heart -o output.wav
 * `torch`, `numpy`, `librosa` – Audio processing
 * `sounddevice`, `soundfile` – Audio playback
 * [`kokoro`](https://huggingface.co/hexgrad/Kokoro-82M) – The TTS model
-* `tkinter`, `customtkinter` – GUI
+* `PySide6` (Qt) – GUI
 * `rich` – Fancy CLI output
 * `socket` - For Daemon and Client communication
 
@@ -545,4 +569,6 @@ Bug reports and feature requests are welcome on GitHub Issues.
 This project is licensed under the [GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE).
 
 You are free to use, modify, and distribute this software under the terms of the GPL, version 3 or (at your option) any later version.
+
+The bundled fonts in `src/fonts/` (Literata and Atkinson Hyperlegible Next) are under the SIL Open Font License 1.1; see `src/fonts/OFL-*.txt`.
 

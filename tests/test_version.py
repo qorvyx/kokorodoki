@@ -26,10 +26,6 @@ def test_get_version_falls_back_to_pyproject(monkeypatch):
     assert config.get_version() == pyproject_version()
 
 
-def test_gui_version_label():
-    assert config.VERSION == f"v{config.get_version()}"
-
-
 @pytest.mark.parametrize(
     "call",
     [
@@ -41,7 +37,8 @@ def test_version_flag_skips_heavy_imports(call):
     env = {**os.environ, "PYTHONPATH": str(SRC)}
     code = (
         f"import sys\ntry:\n    {call}\nexcept SystemExit as e:\n    assert not e.code\n"
-        "assert 'torch' not in sys.modules and 'nltk' not in sys.modules"
+        "assert 'torch' not in sys.modules and 'nltk' not in sys.modules\n"
+        "assert 'PySide6' not in sys.modules"
     )
     result = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True

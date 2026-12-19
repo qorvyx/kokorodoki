@@ -71,12 +71,20 @@ def make_player(pipeline=None):
 
 
 def no_trim(monkeypatch):
-    monkeypatch.setattr(models.librosa.effects, "trim", lambda audio, **kw: (audio, 0))
+    monkeypatch.setattr(
+        models.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
+    )
 
 
 def no_nltk(monkeypatch):
     """SRT export splits each subtitle with nltk, whose data CI doesn't have"""
-    monkeypatch.setattr(models, "split_text_to_sentences", lambda text, lang: [text])
+
+    def split(text, lang, lines=True):
+        # A subtitle's line breaks never split it
+        assert not lines
+        return [text]
+
+    monkeypatch.setattr(models, "split_text_to_sentences", split)
 
 
 def test_put_unless_stopped_gives_up_when_stopped():
@@ -169,6 +177,18 @@ def test_each_speak_gets_its_own_session(monkeypatch):
     assert not player.stop_event.is_set()
 
 
+def test_speak_with_a_stop_event_set_before_it_starts_plays_nothing(monkeypatch):
+    no_trim(monkeypatch)
+    pipeline = FakePipeline()
+    player = make_player(pipeline)
+    stop_event = threading.Event()
+    # A GUI Stop that came before speak() started the session
+    stop_event.set()
+    assert player.speak(["One."], console_mode=False, stop_event=stop_event)
+    assert player.stop_event is stop_event
+    assert pipeline.calls == [] and player.audio_player.played == []
+
+
 def test_generation_error_is_reported(monkeypatch):
     player = make_player(FakePipeline(fail=True))
     assert not player.speak(["One."], console_mode=False)
@@ -257,8 +277,8 @@ def test_stopped_generation_runs_no_more_inference(monkeypatch):
     class StoppingQueue(queue.Queue):
         """Stops the playback once a chunk is queued"""
 
-        def put(self, item, *args, **kwargs):
-            super().put(item, *args, **kwargs)
+        def _put(self, item):
+            super()._put(item)
             stop.set()
 
     audio_queue = StoppingQueue(maxsize=MAX_QUEUED_CHUNKS)
@@ -464,3 +484,243 @@ def test_speak_start_paused_without_an_audio_player():
     assert player.speak(["One."], console_mode=False, start_paused=True)
     assert player.audio_player is not None
     assert not player.audio_player.playing
+
+
+def test_regenerate_reads_on_with_the_new_voice(monkeypatch):
+    no_trim(monkeypatch)
+    pipeline = FakePipeline()
+    player = make_player(pipeline)
+    heard = []
+
+    def on_play(count):
+        if count == 1:
+            player.change_voice("af_bella", None)
+            assert player.regenerate()
+
+    player.audio_player.on_play = on_play
+    sentences = ["One.", "Two.", "Three.", "Four."]
+    assert player.speak(
+        sentences,
+        console_mode=False,
+        on_sentence=lambda index, info: heard.append((index, info.generation)),
+    )
+    # Each sentence once, the first in the old voice and the rest in the new
+    assert [index for index, _ in heard] == [0, 1, 2, 3]
+    assert [generation for _, generation in heard] == [0, 1, 1, 1]
+    remade = [kwargs["voice"] for sentence, kwargs in pipeline.calls[-3:]]
+    assert remade == ["af_bella"] * 3
+    # Nothing is made again once the playback is over
+    assert not player.regenerate()
+
+
+class PairPipeline(FakePipeline):
+    """Reads each sentence in chunks of two words"""
+
+    def __call__(self, sentence, **kwargs):
+        self.calls.append((sentence, kwargs))
+        words = sentence.split()
+        for at in range(0, len(words), 2):
+            audio = types.SimpleNamespace(numpy=lambda: np.ones(10, dtype=np.float32))
+            yield types.SimpleNamespace(
+                audio=audio, graphemes=" ".join(words[at : at + 2])
+            )
+
+
+def heard_chunks(player, sentences):
+    heard = []
+
+    def on_sentence(index, info):
+        words = " ".join(word for word, _, _ in info.words)
+        heard.append((index, info.part, words, info.voice))
+
+    assert player.speak(sentences, console_mode=False, on_sentence=on_sentence)
+    return heard
+
+
+def test_regenerate_goes_on_inside_a_split_sentence(monkeypatch):
+    no_trim(monkeypatch)
+    pipeline = PairPipeline()
+    player = make_player(pipeline)
+
+    def on_play(count):
+        if count == 1:
+            player.change_voice("af_bella", None)
+            assert player.regenerate()
+
+    player.audio_player.on_play = on_play
+    heard = heard_chunks(player, ["a b c d e f.", "Two."])
+    # Nothing skipped, nothing twice, the rest in the new voice
+    assert [(index, part, words) for index, part, words, _ in heard] == [
+        (0, 0, "a b"),
+        (0, 1, "c d"),
+        (0, 2, "e f."),
+        (1, 0, "Two."),
+    ]
+    assert [voice for *_, voice in heard] == ["af_heart"] + ["af_bella"] * 3
+    remade = [kwargs["voice"] for text, kwargs in pipeline.calls if text == "c d e f."]
+    assert remade == ["af_bella"]
+
+
+def test_regenerate_after_a_sentence_last_chunk_starts_the_next(monkeypatch):
+    no_trim(monkeypatch)
+    player = make_player(PairPipeline())
+
+    def on_play(count):
+        if count == 2:
+            player.change_voice("af_bella", None)
+            assert player.regenerate()
+
+    player.audio_player.on_play = on_play
+    heard = heard_chunks(player, ["a b c d", "e f"])
+    assert [(index, words) for index, _, words, _ in heard] == [
+        (0, "a b"),
+        (0, "c d"),
+        (1, "e f"),
+    ]
+    assert heard[-1][-1] == "af_bella"
+
+
+def test_back_remakes_chunks_from_an_older_voice(monkeypatch):
+    no_trim(monkeypatch)
+    player = make_player(FakePipeline())
+
+    def on_play(count):
+        if count == 2:
+            player.change_voice("af_bella", None)
+            assert player.regenerate()
+        elif count == 3:
+            # Back past the playing chunk, to one read in the old voice
+            player.back_sentence()
+            player.back_sentence()
+
+    player.audio_player.on_play = on_play
+    heard = heard_chunks(player, ["One.", "Two.", "Three."])
+    assert [(index, voice) for index, _, _, voice in heard] == [
+        (0, "af_heart"),
+        (1, "af_heart"),
+        (2, "af_bella"),
+        (1, "af_bella"),
+        (2, "af_bella"),
+    ]
+
+
+def test_back_replays_chunks_still_in_the_current_voice():
+    player = make_player()
+    info = models.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart")
+
+    def on_play(count):
+        if count == 2:
+            player.back_sentence()
+            player.back_sentence()
+
+    player.audio_player = FakeAudioPlayer(on_play)
+    for index in range(2):
+        player.audio_queue.put((index, np.full(1, index), info))
+    player.audio_queue.put(None)
+    player.play_audio(result={})
+    played = [int(audio[0]) for audio in player.audio_player.played]
+    assert played == [0, 1, 0, 1]
+
+
+def make_session(sentences):
+    return models.Session(
+        sentences, threading.Event(), queue.Queue(maxsize=8), {"error": None}
+    )
+
+
+def test_a_replaced_generation_end_does_not_end_the_playback():
+    player = make_player()
+    session = make_session(["One.", "Two."])
+    session.generation = 1
+    old = models.ChunkInfo(0, [], 0.1, 1.0, generation=0, voice="af_heart")
+    new = models.ChunkInfo(0, [], 0.1, 1.0, generation=1, voice="af_bella")
+    for item in (
+        (0, np.full(1, 0), old),
+        models.GenerationEnd(0),
+        (1, np.full(1, 1), new),
+        models.GenerationEnd(1),
+    ):
+        session.audio_queue.put(item)
+    player.play_audio(
+        result={},
+        stop_event=session.stop_event,
+        audio_queue=session.audio_queue,
+        session=session,
+    )
+    assert [int(audio[0]) for audio in player.audio_player.played] == [1]
+
+
+def test_a_chunk_taken_before_regenerate_is_read_on_from(monkeypatch):
+    no_trim(monkeypatch)
+    pipeline = FakePipeline()
+    player = make_player(pipeline)
+    session = player.session = make_session(["One.", "Two.", "Three."])
+    info = models.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart", word_count=1)
+    assert player._take(session, (1, np.ones(1), info))
+    assert player.regenerate()
+    assert player.wait_until_idle(5)
+    assert [sentence for sentence, _ in pipeline.calls] == ["Three."]
+
+
+def test_a_chunk_taken_after_regenerate_is_dropped(monkeypatch):
+    no_trim(monkeypatch)
+    pipeline = FakePipeline()
+    player = make_player(pipeline)
+    session = player.session = make_session(["One.", "Two."])
+    session.playing = 0
+    assert player.regenerate()
+    info = models.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart", word_count=1)
+    # Dequeued from the old generation: made again by the new one instead
+    assert not player._take(session, (1, np.ones(1), info))
+    assert session.playing == 0
+    assert player.wait_until_idle(5)
+    assert [sentence for sentence, _ in pipeline.calls] == ["Two."]
+
+
+def test_regenerate_empties_the_queue_at_once(monkeypatch):
+    no_trim(monkeypatch)
+    player = make_player(FakePipeline())
+    session = player.session = make_session(["One.", "Two."])
+    session.gen_stop.set()
+    session.audio_queue.put(models.GenerationEnd(0))
+    hold = threading.Event()
+    monkeypatch.setattr(player, "generate_audio", lambda *a, **k: hold.wait(5))
+    assert player.regenerate()
+    assert session.audio_queue.empty()
+    hold.set()
+    assert player.wait_until_idle(5)
+
+
+def test_back_after_a_language_change_replays_the_old_audio():
+    player = make_player()
+    info = models.ChunkInfo(0, [], 0.1, 1.0, voice="af_heart")
+    player.voice = "af_bella"
+    assert player._stale((0, np.ones(1), info))
+    player.language, player.voice = "b", "bf_emma"
+    assert not player._stale((0, np.ones(1), info))
+
+
+def test_a_language_change_during_back_plays_each_chunk_once(monkeypatch):
+    no_trim(monkeypatch)
+    player = make_player(FakePipeline())
+
+    def on_play(count):
+        if count == 3:
+            player.back_sentence()
+            player.back_sentence()
+        elif count == 4:
+            with player.lock:
+                player.language, player.voice = "f", "ff_siwis"
+            assert player.regenerate()
+
+    player.audio_player.on_play = on_play
+    heard = heard_chunks(player, ["One.", "Two.", "Three.", "Four.", "Five."])
+    assert [(index, voice) for index, _, _, voice in heard] == [
+        (0, "af_heart"),
+        (1, "af_heart"),
+        (2, "af_heart"),
+        (1, "af_heart"),
+        (2, "ff_siwis"),
+        (3, "ff_siwis"),
+        (4, "ff_siwis"),
+    ]

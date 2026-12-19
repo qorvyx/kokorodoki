@@ -8,6 +8,12 @@ def main():
     """Main entry point."""
     args: Args = parse_args()
 
+    if args.gui:
+        # The window opens first and loads Kokoro behind a "Loading voice" state
+        from gui import run_gui
+
+        return run_gui(args)
+
     init_completer()
     init_history(args.history_off)
 

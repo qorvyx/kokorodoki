@@ -70,6 +70,7 @@ from utils import (
     is_command_message,
     is_spoken_text,
     is_transient_accept_error,
+    ocr_text,
     over_memory_limit,
     put_if_room,
     read_client_message,
@@ -92,6 +93,30 @@ def stop_and_wait(player: TTSPlayer) -> None:
             )
 
 
+def ensure_nltk_data() -> None:
+    """Download the nltk sentence tokenizers if they are missing"""
+    try:
+        nltk.data.find("tokenizers/punkt")
+        nltk.data.find("tokenizers/punkt_tab")
+    except LookupError:
+        with console.status(
+            "[yellow]Download nltk tokenizers...[/]",
+            spinner="dots",
+            spinner_style="yellow",
+            speed=0.8,
+        ):
+            nltk.download("punkt", quiet=True)
+            nltk.download("punkt_tab", quiet=True)
+        console.print("[bold green]Downloading nltk tokenizers finished!")
+
+
+def load_pipeline(language: str, device: str | None) -> KPipeline:
+    """Load Kokoro for a language and make sure nltk can split sentences"""
+    pipeline = KPipeline(lang_code=language, repo_id=REPO_ID, device=device)
+    ensure_nltk_data()
+    return pipeline
+
+
 def start(args: Args) -> None:
     """Initialize and run"""
     try:
@@ -107,20 +132,7 @@ def start(args: Args) -> None:
             )
         console.print("[bold green]Kokoro pipeline initialized!")
 
-        # Download nltk tokenizers if not found
-        try:
-            nltk.data.find("tokenizers/punkt")
-            nltk.data.find("tokenizers/punkt_tab")
-        except LookupError:
-            with console.status(
-                "[yellow]Download nltk tokenizers...[/]",
-                spinner="dots",
-                spinner_style="yellow",
-                speed=0.8,
-            ):
-                nltk.download("punkt", quiet=True)
-                nltk.download("punkt_tab", quiet=True)
-            console.print("[bold green]Downloading nltk tokenizers finished!")
+        ensure_nltk_data()
 
         if args.setup:
             # Pre-download the OCR model, which is otherwise loaded on first use
@@ -136,17 +148,6 @@ def start(args: Args) -> None:
                 args.verbose,
                 args.port,
                 get_max_memory(args.max_memory, pipeline),
-            )
-        elif args.gui:
-            from gui import run_gui
-
-            run_gui(
-                pipeline,
-                args.language,
-                args.voice,
-                args.speed,
-                args.device,
-                args.theme,
             )
         elif args.all_voices and args.input_text:
             run_with_all(
@@ -255,7 +256,7 @@ def ocr_image(
     except Exception as e:
         print(f"Error reading image: {e}")
         return
-    text = " ".join(text for _, text, _ in results if text).strip()
+    text = ocr_text(results)
     if text:
         messages.put(OcrResult(generation, text))
     else:

@@ -6,7 +6,6 @@ from config import (
     DEFAULT_LANGUAGE,
     DEFAULT_MAX_MEMORY,
     DEFAULT_SPEED,
-    DEFAULT_THEME,
     DEFAULT_VOICE,
     MAX_SPEED,
     MIN_SPEED,
@@ -14,12 +13,12 @@ from config import (
     console,
     get_version,
 )
+from gui_core import parse_theme
 from utils import (
     display_languages,
     display_themes,
     display_voices,
     get_default_voice,
-    get_gui_themes,
     get_language_map,
     get_voices,
     save_history,
@@ -41,7 +40,7 @@ class Args:
     port: int
     max_memory: int | None
     gui: bool
-    theme: int
+    theme: str | None
     verbose: bool
     ctrl_c_off: bool
     is_srt_file: bool
@@ -190,9 +189,13 @@ def parse_args() -> Args:
     )
     parser.add_argument(
         "--theme",
-        type=int,
-        default=DEFAULT_THEME,
-        help=f"Gui theme: 1-4 dark, 5-7 light (default: {DEFAULT_THEME}, {get_gui_themes()[DEFAULT_THEME]}; use --themes to list them)",
+        type=str,
+        default=None,
+        help=(
+            "Gui theme: evening, morning or system; the old numbers 1-4 open "
+            "evening and 5-7 morning (default: the last one picked, else evening; "
+            "use --themes to list them)"
+        ),
     )
 
     args = parser.parse_args()
@@ -223,7 +226,7 @@ def parse_args() -> Args:
             "[bold red]Error:[/] Only one mode (Console, GUI, Daemon, or CLI) can be selected."
         )
         sys.exit(1)
-    if args.theme != DEFAULT_THEME and not args.gui:
+    if args.theme is not None and not args.gui:
         console.print(
             "[bold yellow]Warning:[/] Invalid use of --theme without --gui or -g"
         )
@@ -268,10 +271,13 @@ def parse_args() -> Args:
         )
         sys.exit(1)
 
-    if args.theme not in get_gui_themes():
-        console.print("[bold red]Error:[/] Invalid theme")
-        display_themes()
-        sys.exit(1)
+    if args.theme is not None:
+        theme = parse_theme(args.theme)
+        if theme is None:
+            console.print(f"[bold red]Error:[/] Invalid theme '{args.theme}'")
+            display_themes()
+            sys.exit(1)
+        args.theme = theme
 
     if args.max_memory is not None and args.max_memory < 0:
         console.print("[bold red]Error:[/] --max-memory can't be negative")

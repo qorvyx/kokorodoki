@@ -49,7 +49,8 @@ services:
       - DISPLAY=${DISPLAY}
       - WAYLAND_DISPLAY=${WAYLAND_DISPLAY}
       - XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}
-      - QT_QPA_PLATFORM=wayland
+      # Wayland when the host has it, else X11
+      - QT_QPA_PLATFORM=wayland;xcb
       - GDK_BACKEND=wayland,x11
     command: ["--gui"]
 

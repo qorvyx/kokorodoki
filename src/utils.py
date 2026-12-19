@@ -7,6 +7,7 @@ import platform
 import queue
 import re
 import socket
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -28,7 +29,6 @@ from config import (
     COMMANDS,
     HISTORY_FILE,
     HISTORY_LIMIT,
-    IMAGE_EXTENSIONS,
     MAX_IMAGE_BYTES,
     MAX_IMAGE_PIXELS,
     MAX_TEXT_BYTES,
@@ -216,6 +216,10 @@ class OcrReader:
     def __init__(self, language_code: str):
         self.languages = get_easyocr_languages(language_code)
         self._loaded: list[str] | None = None
+        # Turned off for good after the GPU ran out of memory
+        self.gpu = True
+        # Called when a read moves to the CPU, e.g. to tell the user
+        self.on_cpu = None
         self._reader = None
         # Held only briefly, so set_language never waits for a load
         self._lock = threading.Lock()
@@ -243,16 +247,105 @@ class OcrReader:
 
             # Built outside the short lock; if the language changed meanwhile,
             # the next read rebuilds it
-            reader = easyocr.Reader(wanted)
+            reader = easyocr.Reader(wanted, gpu=self.gpu)
             with self._lock:
                 self._reader = reader
                 self._loaded = wanted
             return reader
 
-    def readtext(self, image) -> list:
-        """Read text from an image path or bytes"""
+    def readtext(self, image, on_cpu=None) -> list:
+        """Read text from an image path or bytes, on the CPU if the GPU is out of memory
+
+        on_cpu, else self.on_cpu, is called when this read moves to the CPU.
+        """
         with self._read_lock:
+            try:
+                return self.load().readtext(image)
+            except Exception as e:
+                if not self.gpu or not is_cuda_oom(e):
+                    raise
+            console.print("[yellow]OCR ran out of GPU memory, reading on the CPU[/]")
+            on_cpu = on_cpu or self.on_cpu
+            if on_cpu is not None:
+                on_cpu()
+            with self._lock:
+                self.gpu = False
+                self._reader = self._loaded = None
+            free_cuda_cache()
             return self.load().readtext(image)
+
+
+def is_cuda_oom(error: BaseException) -> bool:
+    """Whether an error is torch running out of GPU memory"""
+    return type(error).__name__ == "OutOfMemoryError" or "out of memory" in str(error)
+
+
+def free_cuda_cache() -> None:
+    """Hand cached GPU memory back, if torch is loaded"""
+    gc.collect()
+    torch = sys.modules.get("torch")
+    try:
+        if torch is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+# Pieces this short and this unsure are usually specks, not text
+OCR_SPECK_LENGTH = 3
+OCR_SPECK_CONFIDENCE = 0.3
+# A short, unsure piece less than this share of its line's height is a mark
+# read as text, e.g. a closing quote read as "9)"
+OCR_MARK_HEIGHT = 0.5
+OCR_MARK_CONFIDENCE = 0.5
+# A gap between two lines this many line heights tall starts a paragraph
+OCR_PARAGRAPH_GAP = 0.8
+
+
+def ocr_text(results: list) -> str:
+    """Rebuild lines and paragraphs from easyocr's (box, text, confidence) results"""
+    pieces = []
+    for corners, text, confidence in results:
+        text = (text or "").strip()
+        if not text:
+            continue
+        if len(text) <= OCR_SPECK_LENGTH and confidence < OCR_SPECK_CONFIDENCE:
+            continue
+        ys = [point[1] for point in corners]
+        left = min(point[0] for point in corners)
+        pieces.append((min(ys), max(ys), left, text, confidence))
+    pieces.sort()
+    # Pieces whose middle falls inside a line's height join that line
+    lines: list[list] = []
+    for top, bottom, left, text, confidence in pieces:
+        middle = (top + bottom) / 2
+        line = lines[-1] if lines else None
+        piece = (left, text, bottom - top, confidence)
+        if line is not None and line[0] <= middle <= line[1]:
+            line[0], line[1] = min(line[0], top), max(line[1], bottom)
+            line[2].append(piece)
+        else:
+            lines.append([top, bottom, [piece]])
+    out = ""
+    previous = None
+    for top, bottom, words in lines:
+        tallest = max(height for _, _, height, _ in words)
+        text = " ".join(
+            word
+            for _, word, height, confidence in sorted(words)
+            if not (
+                len(words) > 1
+                and len(word) <= OCR_SPECK_LENGTH
+                and confidence < OCR_MARK_CONFIDENCE
+                and height < OCR_MARK_HEIGHT * tallest
+            )
+        )
+        if previous is not None:
+            height = max(1.0, previous[1] - previous[0])
+            out += "\n\n" if top - previous[1] > OCR_PARAGRAPH_GAP * height else "\n"
+        out += text
+        previous = (top, bottom)
+    return out
 
 
 @dataclass(frozen=True)
@@ -459,87 +552,17 @@ def get_default_voice(language: str, default: str) -> str:
     return next(voice for voice in get_voices() if voice.startswith(language))
 
 
-def get_gui_themes() -> dict[int, str]:
-    """Return the gui theme for each theme number, old numbers kept working"""
-    return {
-        1: "dark",
-        2: "dark",
-        3: "dark",
-        4: "dark",
-        5: "light",
-        6: "light",
-        7: "light",
-    }
-
-
 def display_themes() -> None:
     """Display available gui themes"""
     table = Table(title="Available Themes", box=box.ROUNDED)
-    table.add_column("Number", style="cyan")
+    table.add_column("--theme", style="cyan")
     table.add_column("Theme", style="green")
 
-    table.add_row("1 (or 2-4)", "Dark")
-    table.add_row("5 (or 6-7)", "Light")
+    table.add_row("evening (or 1-4)", "Evening, dark (default)")
+    table.add_row("morning (or 5-7)", "Morning, light")
+    table.add_row("system", "Match the system")
 
     console.print(table)
-
-
-def pick_font(available: list[str] | tuple[str, ...], preferred: list[str]) -> str:
-    """Return the first preferred font family that is installed, else the last one"""
-    installed = {family.lower(): family for family in available}
-    for family in preferred:
-        if family.lower() in installed:
-            return installed[family.lower()]
-    return preferred[-1]
-
-
-def transport_labels(smooth_fonts: bool) -> dict[str, str]:
-    """Button labels; plain text when Tk can't draw symbols (no Xft)"""
-    if smooth_fonts:
-        return {
-            "back": "❚◀",
-            "next": "▶❚",
-            "play": "▶  Play",
-            "pause": "❚❚  Pause",
-            "resume": "▶  Resume",
-        }
-    return {
-        "back": "|<",
-        "next": ">|",
-        "play": "Play",
-        "pause": "Pause",
-        "resume": "Resume",
-    }
-
-
-def has_text(text: str) -> bool:
-    """Whether the reading pane holds something to read"""
-    return bool(text.strip())
-
-
-def is_image_file(path: str) -> bool:
-    """Whether a path looks like an image to OCR"""
-    return os.path.splitext(path.lower())[1] in IMAGE_EXTENSIONS
-
-
-def sentence_progress(index: int | None, total: int) -> tuple[str, float]:
-    """Return the progress label and fraction for the sentence being read"""
-    if total <= 0:
-        return "", 0.0
-    if index is None:
-        return f"{total} sentence{'' if total == 1 else 's'}", 0.0
-    index = max(0, min(index, total - 1))
-    return f"Sentence {index + 1} of {total}", (index + 1) / total
-
-
-def format_speed(speed: float) -> str:
-    """Format a speed for the gui, e.g. 1.2×"""
-    return f"{round(speed, 2):g}×"
-
-
-def reading_padding(width: int, measure: int, minimum: int) -> int:
-    """Return the side padding that keeps the reading text near its measure"""
-    return max(minimum, (width - measure) // 2)
 
 
 def get_nltk_language_map() -> dict[str, str]:
@@ -829,14 +852,176 @@ MAX_SENTENCE_LEN = 350
 MAX_SENTENCE_LEN_NO_SPACES = 100
 
 
-def split_text_to_sentences(text: str, language: str) -> list[str]:
-    """Tokenize text into sentences"""
+@dataclass(frozen=True)
+class ChunkInfo:
+    """What the player knows of an audio chunk besides its sentence"""
+
+    # Chunk number within its sentence
+    part: int
+    # (word, start, end) in seconds from the chunk's start
+    words: list
+    duration: float
+    speed: float
+    # The generation that made it (see TTSPlayer.regenerate)
+    generation: int = 0
+    # The voice that read it
+    voice: str = ""
+    # Its first word's index in the sentence's spoken words, and its word count
+    first_word: int = 0
+    word_count: int = 0
+
+
+def chunk_words(
+    graphemes: str, tokens, duration: float, offset: float = 0.0
+) -> list[tuple[str, float, float]]:
+    """Each spoken word of a chunk with its start and end in seconds
+
+    Kokoro times English tokens (start_ts, end_ts); offset is the silence
+    trimmed from the chunk's start. Without timing (other languages) the times
+    are shared out by characters over the chunk's duration.
+    """
+    words: list[tuple[str, float, float]] = []
+    timed = 0
+    text = ""
+    start = end = None
+    for token in tokens or []:
+        token_start = getattr(token, "start_ts", None)
+        token_end = getattr(token, "end_ts", None)
+        if token_start is not None and token_end is not None:
+            timed += 1
+            if start is None:
+                start = token_start
+            end = token_end
+        text += token.text
+        if token.whitespace and text.strip():
+            words.append((text, start, end))
+            text, start, end = "", None, None
+    if text.strip():
+        words.append((text, start, end))
+    if words and timed * 2 >= len(tokens):
+        out = []
+        last = 0.0
+        for word, start, end in words:
+            # An untimed token starts where the last timed one ended
+            start = last if start is None else min(duration, max(0.0, start - offset))
+            end = start if end is None else min(duration, max(start, end - offset))
+            out.append((word.strip(), float(start), float(end)))
+            last = end
+        return out
+    parts = graphemes.split()
+    total = sum(len(part) + 1 for part in parts)
+    out = []
+    at = 0
+    for part in parts:
+        start = duration * at / total
+        at += len(part) + 1
+        out.append((part, start, duration * at / total))
+    return out
+
+
+# Punctuation that ends a sentence somewhere in a paragraph
+SENTENCE_PUNCTUATION = re.compile(r"[.!?…。！？।॥]")
+# A word broken over two lines with a hyphen, e.g. "my-\nself"
+HYPHEN_BREAK = re.compile(r"(?<=\w)-[ \t]*\r?\n[ \t]*(?=\w)")
+HYPHEN_END = re.compile(r"\w-[ \t]*\r?\n$")
+PARAGRAPH_BREAK = re.compile(r"\r?\n[ \t]*\r?\n")
+# In a block without sentence punctuation, lines read like list items when
+# most have at most LIST_WORDS words, or when most start like an item
+# (capital, bullet or number) and are shorter than LIST_SHARE of the widest
+LIST_WORDS = 3
+LIST_SHARE = 0.6
+LIST_START = re.compile(r"[-*•·–—\d]|[^\W\d_]", re.UNICODE)
+# A paragraph's first line this much shorter than the widest is a heading
+HEADING_SHARE = 0.6
+# Lines ending like this carry on
+CONTINUES = (",", "-", "–", "—", "(", ":", ";")
+
+
+def is_list_block(lines: list[str]) -> bool:
+    """Whether a paragraph's lines are list items rather than wrapped prose"""
+    if len(lines) < 2 or SENTENCE_PUNCTUATION.search("".join(lines)):
+        return False
+    lines = [line.strip() for line in lines]
+    most = len(lines) // 2 + 1
+    if sum(len(line.split()) <= LIST_WORDS for line in lines) >= most:
+        return True
+    widest = max(len(line) for line in lines)
+    starts = sum(
+        LIST_START.match(line) is not None and not line[0].islower() for line in lines
+    )
+    short = sum(len(line) < LIST_SHARE * widest for line in lines)
+    return starts >= most and short >= most
+
+
+def is_heading(lines: list[str]) -> bool:
+    """Whether a paragraph's first line is a short title over its text"""
+    if len(lines) < 2:
+        return False
+    first, after = lines[0].strip(), lines[1].strip()
+    widest = max(len(line.strip()) for line in lines)
+    return (
+        len(first) < HEADING_SHARE * widest
+        and not first.endswith(CONTINUES)
+        and SENTENCE_PUNCTUATION.search(first) is None
+        and after[:1].isupper()
+    )
+
+
+def paragraph_blocks(text: str) -> list[str]:
+    """Split text at blank lines only"""
+    return [block.strip() for block in PARAGRAPH_BREAK.split(text) if block.strip()]
+
+
+def line_blocks(text: str) -> list[str]:
+    """Split text where its line breaks end sentences, keeping the text as it is
+
+    Blank lines always do. Single line breaks are wrapped prose and joined,
+    except in list-like paragraphs (mostly short lines, no sentence
+    punctuation) and after a paragraph's heading line.
+    """
+    blocks = []
+    for paragraph in PARAGRAPH_BREAK.split(text):
+        lines = paragraph.splitlines(keepends=True)
+        # Hyphenated breaks are joined first, so they never split a block
+        joined: list[str] = []
+        for line in lines:
+            if (
+                joined
+                and HYPHEN_END.search(joined[-1])
+                and line.lstrip(" \t")[:1].isalnum()
+            ):
+                joined[-1] += line
+            else:
+                joined.append(line)
+        joined = [line for line in joined if line.strip()]
+        if is_list_block(joined):
+            blocks.extend(joined)
+        elif is_heading(joined):
+            blocks.append(joined[0])
+            blocks.append("".join(joined[1:]))
+        else:
+            blocks.append("".join(joined))
+    return [block.strip() for block in blocks if block.strip()]
+
+
+def spoken_text(sentence: str) -> str:
+    """A sentence as it is spoken: hyphenated line breaks joined, one line"""
+    # The hyphen is kept: "well-known" must stay so, and "my-self" reads fine
+    return " ".join(HYPHEN_BREAK.sub("-", sentence).split())
+
+
+def split_text_to_sentences(text: str, language: str, lines: bool = True) -> list[str]:
+    """Tokenize text into sentences, which are found in text as they are
+
+    With lines False, single line breaks never end a sentence (subtitles).
+    """
     # Imported here, so the client doesn't load nltk
     from nltk import sent_tokenize
 
     sentences = [
         part.strip()
-        for sentence in sent_tokenize(text, language=language)
+        for block in (line_blocks(text) if lines else paragraph_blocks(text))
+        for sentence in sent_tokenize(block, language=language)
         for part in NON_LATIN_SENTENCE_END.split(sentence)
         if part.strip()
     ]

@@ -55,13 +55,9 @@ MAX_TEXT_BYTES = 2_000_000
 MAX_IMAGE_BYTES = 20_000_000
 # Largest image the daemon OCRs; decoding takes a few bytes per pixel
 MAX_IMAGE_PIXELS = 40_000_000
-TITLE = "KokoroDoki"
-WINDOW_SIZE = "900x680"
+TITLE = "kokorodoki"
+WINDOW_SIZE = (900, 640)
 MIN_WINDOW_SIZE = (640, 480)
-DEFAULT_THEME = 1
-# Installed fonts are picked at runtime, first match wins
-UI_FONTS = ["Inter", "Segoe UI", "Cantarell", "Noto Sans", "DejaVu Sans"]
-READING_FONTS = ["Noto Serif", "Georgia", "DejaVu Serif"]
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif")
 
 console = Console()
@@ -84,10 +80,3 @@ def get_version() -> str:
                 return tomllib.load(f)["project"]["version"]
         except (OSError, KeyError, tomllib.TOMLDecodeError):
             return "unknown"
-
-
-def __getattr__(name: str) -> str:
-    """Compute VERSION only when something imports it (the GUI)"""
-    if name == "VERSION":
-        return f"v{get_version()}"
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

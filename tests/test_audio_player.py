@@ -254,7 +254,26 @@ def test_playback_opens_device_before_first_clip(fake_sd):
 def test_pause_and_resume_before_first_playback():
     player = make_tts_player()
     player.pause_playback()
+    # Kept for the next speak(), which the GUI starts with start_paused=paused
+    assert player.paused
     player.resume_playback()
+    assert not player.paused
+
+
+def test_play_audio_reports_each_chunk_sentence(fake_sd):
+    player = make_tts_player()
+    stop = threading.Event()
+    audio_queue = models.queue.Queue()
+    audio_queue.put((3, np.zeros(10, dtype=np.float32)))
+    started = []
+
+    def on_sentence(index):
+        started.append(index)
+        stop.set()
+
+    player.play_audio(on_sentence, {}, stop, audio_queue)
+    assert started == [3]
+    player.audio_player.close()
 
 
 def test_change_language_to_current_keeps_pipeline():
@@ -470,7 +489,9 @@ def test_playback_error_stops_generation(fake_sd, monkeypatch):
         raise ValueError("bad clip")
 
     monkeypatch.setattr(fake_sd, "OutputStream", broken_stream)
-    monkeypatch.setattr(models.librosa.effects, "trim", lambda audio, **kw: (audio, 0))
+    monkeypatch.setattr(
+        models.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
+    )
     player = make_tts_player()
     player.pipeline = FakePipeline()
     assert not player.speak(["One.", "Two.", "Three."], console_mode=False)
@@ -480,7 +501,9 @@ def test_playback_error_stops_generation(fake_sd, monkeypatch):
 
 
 def test_overlapping_old_playback_does_not_fail_new_speak(fake_sd, monkeypatch):
-    monkeypatch.setattr(models.librosa.effects, "trim", lambda audio, **kw: (audio, 0))
+    monkeypatch.setattr(
+        models.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
+    )
     player = make_tts_player()
     player.pipeline = FakePipeline()
     player.audio_player = AudioPlayer(24000, idle_delay=0.05)
