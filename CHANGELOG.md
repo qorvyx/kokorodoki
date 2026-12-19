@@ -5,7 +5,26 @@ All notable changes to kokorodoki are listed here. The format follows
 [Semantic Versioning](https://semver.org/) (still `0.x`: minor versions add features,
 patch versions only fix bugs).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-19
+
+Everything since 0.1.0: the review fixes and the new Qt GUI.
+
+### Added
+- `--version` for `kokorodoki` and `doki`.
+- `--max-memory` (daemon, Linux): restart an idle CPU daemon, with the same settings,
+  once it uses more than this many MB (default 3000 on CPU, off on GPU).
+- `doki --exit` stops reading and shuts the daemon down.
+- Without `--voice`, the first voice of the chosen `--language` is used.
+- GUI keyboard shortcuts: `Space` play/pause, `←`/`→` back/next sentence, `Ctrl+O` open
+  a file.
+- Tests (pytest) and lint (ruff) configuration.
+- GUI: the word being spoken is highlighted inside the sentence; click a word to read
+  from there.
+- GUI: save the audio of the current text as a WAV file (`Ctrl+S` or the download
+  button), in the background with progress.
+- GUI: a spinner over the text while a language loads, an image is read or audio is
+  saved; a warning banner when the GPU is full and an image is read on the CPU.
+- A project logo, used as the window icon and in the README.
 
 ### Changed
 - The GUI is rebuilt with Qt (PySide6) as a read-along window. The sentence being
@@ -14,7 +33,7 @@ patch versions only fix bugs).
   A time bar above the controls shows elapsed and estimated total time; click or drag
   it to read from that point. Settings can switch it to one segment per sentence.
 - Click a sentence, or a point of the time bar, to read from there.
-- The window opens at once and shows "Loading voice…" while the model loads.
+- The window opens at once and shows "Loading Kokoro…" in the status line while the model loads.
 - A voice sheet (the voice chip, or `V`) picks the language and voice, with a search.
 - Two themes, Evening (dark, the default) and Morning (light), plus "Match the
   system". `--theme` takes `evening`, `morning` or `system`; the old numbers still
@@ -28,34 +47,6 @@ patch versions only fix bugs).
 - Files and images can be dropped on the window, and an image on the clipboard is
   read with OCR when pasted.
 - CustomTkinter and Tk are no longer needed (`python3-tk` can be removed).
-
-### Fixed
-- The GUI no longer freezes on large texts: sentences are found in one pass, off the
-  window's thread.
-- Space resumes after a pause instead of typing a space; the text stays locked while
-  paused until `E` unlocks it.
-- Reading text from an image with a non-ASCII path works on Windows.
-- `.srt` files opened in the GUI are read without their numbers and timestamps, and
-  the file dialog lists every image type OCR accepts.
-- Closing the window while reading no longer waits for the playback to end.
-
-## [0.2.0] - Unreleased
-
-Everything since 0.1.0, up to the review fixes.
-
-### Added
-- `--version` for `kokorodoki` and `doki`.
-- `--max-memory` (daemon, Linux): restart an idle CPU daemon, with the same settings,
-  once it uses more than this many MB (default 3000 on CPU, off on GPU).
-- `doki --exit` stops reading and shuts the daemon down.
-- Without `--voice`, the first voice of the chosen `--language` is used.
-- GUI keyboard shortcuts: `Space` play/pause, `←`/`→` back/next sentence, `Ctrl+O` open
-  a file.
-- Tests (pytest) and lint (ruff) configuration.
-
-### Changed
-- The GUI is redesigned with CustomTkinter: dark and light themes (`--theme 1-4` dark,
-  `5-7` light) and a button to switch them at runtime.
 - The default daemon port is now `5600` (was `5561`), outside the ports `adb` scans.
 - OCR (easyocr) loads only when the first image arrives and runs beside playback, so the
   daemon keeps answering commands while it reads an image.
@@ -75,6 +66,22 @@ Everything since 0.1.0, up to the review fixes.
   compose files work on SELinux hosts (Fedora).
 - `split_by_words` and other review bugs in text splitting and SRT handling.
 
+- The GUI no longer freezes on large texts: sentences are found in one pass, off the
+  window's thread.
+- Space resumes after a pause instead of typing a space; the text stays locked while
+  paused until `E` unlocks it.
+- Reading text from an image with a non-ASCII path works on Windows.
+- `.srt` files opened in the GUI are read without their numbers and timestamps, and
+  the file dialog lists every image type OCR accepts.
+- Closing the window while reading no longer waits for the playback to end.
+- Changing the voice, language or speed while reading applies from the next sentence,
+  and going back replays in the new voice.
+- Text from images keeps its lines and paragraphs, and stray OCR specks such as a
+  misread quote are dropped. If the GPU runs out of memory, OCR moves to the CPU.
+- Blank lines and short lists without punctuation are read as separate sentences;
+  wrapped prose and subtitle lines stay joined.
+- GUI errors are short, with details only in the terminal.
+
 ### Security
 - The daemon, which has no authentication, listens on `127.0.0.1` only (was all
   interfaces). Docker publishes its port on `127.0.0.1` only.
@@ -88,5 +95,5 @@ Everything since 0.1.0, up to the review fixes.
 The version before this changelog started: console, CLI, daemon with the `doki`
 client, a Tkinter GUI, SRT export, OCR of images, Docker and Windows support.
 
-[0.2.0]: https://github.com/qorvyx/kokorodoki/compare/v0.1.0...v0.2.0
+[0.2.0]: https://github.com/qorvyx/kokorodoki/releases/tag/v0.2.0
 [0.1.0]: https://github.com/qorvyx/kokorodoki/releases/tag/v0.1.0
