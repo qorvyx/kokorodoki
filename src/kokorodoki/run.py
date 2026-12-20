@@ -73,7 +73,7 @@ from kokorodoki.protocol import (
     read_client_message,
     run_command_lines,
 )
-from kokorodoki.text import split_text_to_sentences
+from kokorodoki.text import nltk_data_dir, split_text_to_sentences
 
 # Seconds to wait before accepting again after a passing accept() error
 ACCEPT_RETRY_DELAY = 0.5
@@ -91,6 +91,11 @@ def stop_and_wait(player: TTSPlayer) -> None:
 
 def ensure_nltk_data() -> None:
     """Download the nltk sentence tokenizers if they are missing"""
+    data_dir = nltk_data_dir()
+    if data_dir:
+        # Searched first, so a download there is found next time
+        if data_dir not in nltk.data.path:
+            nltk.data.path.insert(0, data_dir)
     try:
         nltk.data.find("tokenizers/punkt")
         nltk.data.find("tokenizers/punkt_tab")
@@ -101,8 +106,8 @@ def ensure_nltk_data() -> None:
             spinner_style="yellow",
             speed=0.8,
         ):
-            nltk.download("punkt", quiet=True)
-            nltk.download("punkt_tab", quiet=True)
+            nltk.download("punkt", download_dir=data_dir, quiet=True)
+            nltk.download("punkt_tab", download_dir=data_dir, quiet=True)
         console.print("[bold green]Downloading nltk tokenizers finished!")
 
 

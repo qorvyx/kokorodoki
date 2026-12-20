@@ -1,7 +1,25 @@
 """Text splitting into sentences and chunks, and word timings of a chunk"""
 
+import os
+import platform
 import re
 from dataclasses import dataclass
+
+
+def nltk_data_dir() -> str | None:
+    """Return the folder kokorodoki keeps nltk data in, or None to use nltk's own choice
+
+    NLTK_DATA wins when set. Otherwise the data goes in the user data folder instead
+    of nltk's default ~/nltk_data: $XDG_DATA_HOME/nltk_data (~/.local/share/nltk_data)
+    on Linux, %LOCALAPPDATA%\\nltk_data on Windows.
+    """
+    if os.environ.get("NLTK_DATA"):
+        return None
+    if platform.system() == "Windows":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, "nltk_data")
 
 
 def split_by_words(chunk: str, max_len: int) -> list[str]:
