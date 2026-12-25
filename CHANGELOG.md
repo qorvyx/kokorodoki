@@ -5,7 +5,7 @@ All notable changes to kokorodoki are listed here. The format follows
 [Semantic Versioning](https://semver.org/) (still `0.x`: minor versions add features,
 patch versions only fix bugs).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
 
 ### Added
 - Paradee-8M engine (optional `paradee` extra): `--engine paradee`, `!engine paradee`,
@@ -139,5 +139,6 @@ Everything since 0.1.0: the review fixes and the new Qt GUI.
 The version before this changelog started: console, CLI, daemon with the `doki`
 client, a Tkinter GUI, SRT export, OCR of images, Docker and Windows support.
 
+[0.3.0]: https://github.com/qorvyx/kokorodoki/releases/tag/v0.3.0
 [0.2.0]: https://github.com/qorvyx/kokorodoki/releases/tag/v0.2.0
 [0.1.0]: https://github.com/qorvyx/kokorodoki/releases/tag/v0.1.0
