@@ -197,6 +197,25 @@ QMenu::item {{ padding: 8px 14px; border-radius: 8px; color: {ink}; }}
 QMenu::item:selected {{ background: {band}; }}
 QMenu::separator {{ height: 1px; background: {line}; margin: 4px 8px; }}
 QMessageBox, QDialog {{ background: {raised}; }}
+
+QPushButton#EngineRow:disabled {{ background: transparent; border-color: transparent; }}
+QLabel#RowName:disabled {{ color: {muted}; }}
+QLabel#RowNote {{ color: {muted}; font-size: 12px; font-style: italic; }}
+QLabel#RowNote[tone="busy"] {{ color: {accent}; font-style: normal; }}
+QLabel#EmptyGroup {{ color: {muted}; font-size: 12px; padding: 2px 10px 8px 10px; }}
+QLabel#DialogTitle {{ font-size: 20px; font-weight: 700; }}
+QLabel#DialogStatus {{ color: {warn}; font-size: 13px; }}
+QLabel#DialogStatus[tone="muted"] {{ color: {muted}; }}
+QLabel#DialogStatus[tone="ok"] {{ color: {ok}; }}
+QLabel#StepNumber {{
+    border-radius: 12px; background: {band}; color: {ink}; font-size: 12px; font-weight: 700;
+}}
+QFrame#Clip {{ background: {surface}; border: 1px solid {line}; border-radius: 10px; }}
+QFrame#Notice {{ background: {surface}; border: none; border-radius: 10px; }}
+QLabel#ReadAloud {{ font-family: "{reading_font}"; font-size: 16px; }}
+QLabel#Countdown {{ font-size: 14px; font-weight: 700; }}
+QLabel#ConsentText {{ font-size: 14px; }}
+QToolButton[kind="danger"]:hover {{ background: {danger_bg}; }}
 """
 
 

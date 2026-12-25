@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import kokorodoki.audio as audio_mod
+import kokorodoki.engines.kokoro as kokoro_mod
 import kokorodoki.player as player_mod
 from kokorodoki.audio import (
     AudioDeviceError,
@@ -14,6 +15,7 @@ from kokorodoki.audio import (
     preroll_frames,
     probe_failure,
 )
+from kokorodoki.engines.kokoro import KokoroEngine
 from kokorodoki.player import TTSPlayer
 
 
@@ -241,7 +243,7 @@ def test_preroll_counts_time_the_stream_was_open(fake_sd, monkeypatch):
 
 
 def make_tts_player():
-    return TTSPlayer(None, "a", "af_heart", 1.0, False)
+    return TTSPlayer(KokoroEngine(), "a", "af_heart", 1.0, False)
 
 
 def test_playback_opens_device_before_first_clip(fake_sd):
@@ -280,9 +282,9 @@ def test_play_audio_reports_each_chunk_sentence(fake_sd):
 def test_change_language_to_current_keeps_pipeline():
     pipeline = object()
     player = make_tts_player()
-    player.pipeline = pipeline
+    player.engine.pipeline = pipeline
     assert player.change_language("a", None)
-    assert player.pipeline is pipeline
+    assert player.engine.pipeline is pipeline
 
 
 def test_pause_holds_the_next_clip(fake_sd):
@@ -304,14 +306,14 @@ def test_failed_language_load_keeps_current_language(monkeypatch):
     def broken_pipeline(**kwargs):
         raise RuntimeError("missing japanese extra")
 
-    monkeypatch.setattr(player_mod, "KPipeline", broken_pipeline)
+    monkeypatch.setattr(kokoro_mod, "KPipeline", broken_pipeline)
     pipeline = types.SimpleNamespace(model=object())
     player = make_tts_player()
-    player.pipeline = pipeline
+    player.engine.pipeline = pipeline
     with pytest.raises(RuntimeError):
         player.change_language("j", None)
     assert player.language == "a"
-    assert player.pipeline is pipeline
+    assert player.engine.pipeline is pipeline
     assert player.voice == "af_heart"
 
 
@@ -322,13 +324,13 @@ def test_language_change_reuses_the_loaded_model(monkeypatch):
         calls.append(kwargs)
         return types.SimpleNamespace(model=kwargs["model"])
 
-    monkeypatch.setattr(player_mod, "KPipeline", fake_pipeline)
+    monkeypatch.setattr(kokoro_mod, "KPipeline", fake_pipeline)
     model = object()
     player = make_tts_player()
-    player.pipeline = types.SimpleNamespace(model=model)
+    player.engine.pipeline = types.SimpleNamespace(model=model)
     assert player.change_language("b", None)
     assert calls[0]["model"] is model
-    assert player.pipeline.model is model
+    assert player.engine.pipeline.model is model
     assert player.language == "b"
     assert player.voice.startswith("b")
 
@@ -490,11 +492,9 @@ def test_playback_error_stops_generation(fake_sd, monkeypatch):
         raise ValueError("bad clip")
 
     monkeypatch.setattr(fake_sd, "OutputStream", broken_stream)
-    monkeypatch.setattr(
-        player_mod.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
-    )
+    monkeypatch.setattr(player_mod, "trim_bounds", lambda audio, *a: (0, len(audio)))
     player = make_tts_player()
-    player.pipeline = FakePipeline()
+    player.engine.pipeline = FakePipeline()
     assert not player.speak(["One.", "Two.", "Three."], console_mode=False)
     assert player.device_error == "Playback error: bad clip"
     assert player.stop_event.is_set()
@@ -502,11 +502,9 @@ def test_playback_error_stops_generation(fake_sd, monkeypatch):
 
 
 def test_overlapping_old_playback_does_not_fail_new_speak(fake_sd, monkeypatch):
-    monkeypatch.setattr(
-        player_mod.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
-    )
+    monkeypatch.setattr(player_mod, "trim_bounds", lambda audio, *a: (0, len(audio)))
     player = make_tts_player()
-    player.pipeline = FakePipeline()
+    player.engine.pipeline = FakePipeline()
     player.audio_player = AudioPlayer(24000, idle_delay=0.05)
     old_result = {"error": None}
 
@@ -528,3 +526,25 @@ def test_overlapping_old_playback_does_not_fail_new_speak(fake_sd, monkeypatch):
     assert player.speak(["One."], console_mode=False)
     assert player.device_error is None
     assert "gone" in old_result["error"]
+
+
+def test_wait_returns_when_the_clip_ends(fake_sd):
+    player = AudioPlayer(24000)
+    player.play(np.zeros(10, np.float32))
+    assert not player.wait(0.01)
+    out = np.zeros((480, 2), np.float32)
+    fake_sd.streams[0].callback(out, 480, None, None)
+    assert player.wait(0.01) and not player.is_playing
+
+
+def test_a_stream_stopping_mid_clip_ends_the_clip(fake_sd):
+    player = AudioPlayer(24000, idle_delay=0.05)
+    player.play(np.zeros(24000))
+    assert player.is_playing
+    # The device went away: PortAudio calls the finished callback
+    player._finished_callback()
+    assert not player.is_playing and player.wait(0)
+    # The next clip opens a new stream
+    player.play(np.zeros(10))
+    assert len(fake_sd.streams) == 2 and fake_sd.streams[0].closed
+    player.close()

@@ -721,6 +721,41 @@ class Switch(QAbstractButton):
         painter.drawEllipse(QRectF(x, 4, 14, 14))
 
 
+class CheckBox(QAbstractButton):
+    """A tick box drawn in the theme's colours"""
+
+    SIZE = 20
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def sizeHint(self) -> QSize:
+        return QSize(self.SIZE, self.SIZE)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(1.5, 1.5, self.SIZE - 3, self.SIZE - 3)
+        checked = self.isChecked()
+        edge = "accent" if checked or self.hasFocus() else "muted"
+        painter.setPen(QPen(colour(edge), 2 if self.hasFocus() else 1.5))
+        painter.setBrush(colour("accent" if checked else "surface"))
+        painter.drawRoundedRect(box, 5, 5)
+        if checked:
+            pen = QPen(colour("on-accent"), 2)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawPolyline(
+                [QPointF(5.5, 10.5), QPointF(8.5, 13.5), QPointF(14.5, 6.5)]
+            )
+        painter.end()
+
+
 class Segmented(QFrame):
     """A row of choices, one selected"""
 

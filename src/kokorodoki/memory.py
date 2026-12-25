@@ -29,9 +29,17 @@ def over_memory_limit(rss_mb: float | None, limit_mb: int) -> bool:
     return limit_mb > 0 and rss_mb is not None and rss_mb > limit_mb
 
 
-def restart_argv(argv: list[str], language: str, voice: str, speed: float) -> list[str]:
-    """Return argv with the current language, voice and speed, for a restart"""
+def restart_argv(
+    argv: list[str],
+    language: str,
+    voice: str,
+    speed: float,
+    engine: str | None = None,
+) -> list[str]:
+    """Return argv with the current engine, language, voice and speed, for a restart"""
     options = {"--language", "-l", "--voice", "-v", "--speed", "-s"}
+    if engine is not None:
+        options.add("--engine")
     kept = []
     skip_value = False
     for arg in argv:
@@ -41,7 +49,10 @@ def restart_argv(argv: list[str], language: str, voice: str, speed: float) -> li
             skip_value = True
         elif arg.split("=", 1)[0] not in options:
             kept.append(arg)
-    return [*kept, "--language", language, "--voice", voice, "--speed", str(speed)]
+    settings = ["--language", language, "--voice", voice, "--speed", str(speed)]
+    if engine is not None:
+        settings = ["--engine", engine, *settings]
+    return [*kept, *settings]
 
 
 _malloc_trim = None

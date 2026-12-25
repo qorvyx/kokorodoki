@@ -45,16 +45,41 @@ def display_languages() -> None:
     console.print(table)
 
 
-def display_voices(language=None) -> None:
-    """Display available voices in a formatted table."""
-    voices = get_voices()
-    table = Table(title="Available Voices", box=box.ROUNDED)
-    table.add_column("Voice ID", style="cyan")
-    table.add_column("Prefix", style="yellow")
+def display_voices(language=None, engine_id: str = "kokoro") -> None:
+    """Display an engine's voices in a formatted table"""
+    # Reads the registry only; no engine module is imported
+    from kokorodoki.engines import ENGINES, USER_PREFIX, voice_languages
 
-    if language not in get_language_map() and language is not None:
+    info = ENGINES.get(engine_id)
+    voices = list(info.voices) if info is not None else get_voices()
+    name = info.name if info is not None else "Kokoro"
+    table = Table(title=f"Available {name} Voices", box=box.ROUNDED)
+    table.add_column("Voice ID", style="cyan")
+    table.add_column(
+        "Prefix" if info is None or not info.shared_voices else "Reads", style="yellow"
+    )
+
+    names = get_language_map()
+    if language not in names and language is not None:
         console.print(f"[bold red]Error:[/] Invalid language '{language}'")
         display_languages()
+        return
+
+    if info is not None and info.shared_voices:
+        if language is not None and language not in info.languages:
+            voices = []
+        for voice in voices:
+            table.add_row(voice, "Every language")
+        if info.cloning:
+            from kokorodoki.engines.voices import list_voices
+
+            for user in list_voices(engine_id):
+                slug = USER_PREFIX + user.slug
+                languages = voice_languages(engine_id, slug)
+                if language is None or language in languages:
+                    shown = ", ".join(names.get(code, code) for code in languages)
+                    table.add_row(slug, f"Your voice ({shown})")
+        console.print(table)
         return
 
     for voice in voices:
@@ -77,9 +102,41 @@ def display_voices(language=None) -> None:
     console.print(table)
 
 
-def display_status(language: str, voice: str, speed: float) -> None:
+def display_engines() -> None:
+    """Display the engines and whether they are installed"""
+    # Reads the registry only; no engine module is imported
+    from kokorodoki.engines import ENGINES, is_installed
+
+    table = Table(title="Available Engines", box=box.ROUNDED)
+    table.add_column("Engine", style="cyan")
+    table.add_column("Name", style="green")
+    table.add_column("Installed", style="yellow")
+    table.add_column("Languages")
+    table.add_column("Device")
+    table.add_column("Speed")
+    table.add_column("Cloning")
+    table.add_column("Download")
+    for info in ENGINES.values():
+        table.add_row(
+            info.id,
+            info.name,
+            "yes" if is_installed(info.id) else "no",
+            " ".join(info.languages),
+            "GPU or CPU" if info.gpu else "CPU",
+            info.speed,
+            "yes" if info.cloning else "no",
+            info.download,
+        )
+    console.print(table)
+
+
+def display_status(
+    language: str, voice: str, speed: float, engine: str | None = None
+) -> None:
     """Display current settings."""
     console.print("[green]Currently:[/]")
+    if engine is not None:
+        console.print(f"  Engine: [cyan]{engine}[/]")
     console.print(f"  Language: [cyan]{get_language_map()[language]}[/]")
     console.print(f"  Voice: [cyan]{voice}[/]")
     console.print(f"  Speed: [cyan]{speed}[/]")
@@ -121,14 +178,25 @@ def display_help() -> None:
         {
             "group": "Audio Settings",
             "commands": [
+                (
+                    "!engine <id> [lang] [voice]",
+                    "Change the TTS engine, loading it in that language and voice",
+                    "!engine pocket f estelle",
+                ),
                 ("!lang <code>", "Change language", "!lang b"),
-                ("!voice <name>", "Change voice", "!voice af_bella"),
+                ("!voice <name>", "Change voice (or engine:voice)", "!voice af_bella"),
                 ("!speed <value>", "Set playback speed (0.5-2.0)", "!speed 1.5"),
+                (
+                    "!clone <file> <name>",
+                    "Copy a voice from a recording (Pocket TTS, console only)",
+                    "!clone me.wav grandpa",
+                ),
             ],
         },
         {
             "group": "Information",
             "commands": [
+                ("!list_engines", "List the TTS engines", "!list_engines"),
                 ("!list_langs", "List available languages", "!list_langs"),
                 (
                     "!list_voices",

@@ -20,6 +20,8 @@ def get_easyocr_language_map() -> dict[str, str]:
         "p": "pt",
         "j": "ja",
         "z": "ch_sim",
+        "de": "de",
+        "nl": "nl",
     }
 
 
@@ -99,9 +101,19 @@ class OcrReader:
             return self.load().readtext(image)
 
 
+# How CUDA, cuBLAS and cuDNN say an allocation failed
+CUDA_OOM_MARKS = ("out of memory", "out_of_memory", "alloc_failed")
+
+
+def is_oom_text(text: str) -> bool:
+    """Whether an error message says the GPU ran out of memory"""
+    lower = text.lower()
+    return any(mark in lower for mark in CUDA_OOM_MARKS)
+
+
 def is_cuda_oom(error: BaseException) -> bool:
     """Whether an error is torch running out of GPU memory"""
-    return type(error).__name__ == "OutOfMemoryError" or "out of memory" in str(error)
+    return type(error).__name__ == "OutOfMemoryError" or is_oom_text(str(error))
 
 
 def free_cuda_cache() -> None:

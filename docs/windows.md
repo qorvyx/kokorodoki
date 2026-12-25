@@ -121,6 +121,15 @@ doki
 doki -v af_sky
 ```
 
+### Other engines (Paradee, Pocket TTS)
+
+Install the extras with `uv sync --inexact --extra paradee --extra pocket` (source
+checkout) or `uv tool install -p python3.12 "kokorodoki[paradee,pocket] @ https://github.com/qorvyx/kokorodoki/archive/refs/heads/master.zip"`.
+**Pocket TTS on Windows is untested**: it should share the pinned torch 2.5.1 (cu121), which
+meets pocket-tts's `torch>=2.5`, but no Windows run has been done yet. Paradee only needs
+onnxruntime, which has Windows wheels, but is untested on Windows too. Copied voices are
+stored in `%LOCALAPPDATA%\kokorodoki\voices\pocket\`.
+
 ---
 
 ## Running with CUDA

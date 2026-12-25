@@ -49,6 +49,13 @@ windows-torch = [
     "torchvision@https://download.pytorch.org/whl/cu121/torchvision-0.20.1%2Bcu121-cp312-cp312-win_amd64.whl ; sys_platform == 'win32'",
     "torchaudio@https://download.pytorch.org/whl/cu121/torchaudio-2.5.1%2Bcu121-cp312-cp312-win_amd64.whl ; sys_platform == 'win32'",
 ]
+# Paradee-8M: a small ONNX engine, CPU only
+paradee = [
+    "onnxruntime==1.32.0",
+    "paradee @ git+https://github.com/sahilmahendrakar/paradee@2de547e45da92840a636c499eb0782e988be1e47",
+]
+# Pocket TTS (Kyutai): small engine that can copy a voice, on the GPU or CPU
+pocket = ["pocket-tts==4.0.1"]
 dev = ["pytest"]
 
 
@@ -98,10 +105,6 @@ src = ["src"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 ignore = ["E501"]
-
-[tool.ruff.lint.per-file-ignores]
-# Kokoro is loaded behind a spinner before the remaining imports
-"src/kokorodoki/run.py" = ["E402"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

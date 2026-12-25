@@ -13,6 +13,8 @@ def get_language_map() -> dict[str, str]:
         "p": "Brazilian Portuguese",
         "j": "Japanese",
         "z": "Mandarin Chinese",
+        "de": "German",
+        "nl": "Dutch",
     }
 
 
@@ -92,6 +94,8 @@ def get_nltk_language_map() -> dict[str, str]:
         "f": "french",
         "i": "italian",
         "p": "portuguese",
+        "de": "german",
+        "nl": "dutch",
     }
 
 

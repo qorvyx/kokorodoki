@@ -22,7 +22,8 @@ from kokorodoki.config import (
     get_version,
 )
 from kokorodoki.console import display_languages, display_voices
-from kokorodoki.languages import get_language_map, get_voices
+from kokorodoki.engines import ENGINES, engine_ids, parse_voice, voice_languages
+from kokorodoki.languages import get_language_map
 from kokorodoki.protocol import message_limit
 
 
@@ -206,10 +207,23 @@ def send_action(action: str) -> None:
 
 
 def settings_commands(
-    speed: float | None, language: str | None, voice: str | None, status: bool
+    speed: float | None,
+    language: str | None,
+    voice: str | None,
+    status: bool,
+    engine: str | None = None,
 ) -> list[str]:
     """Return the daemon commands for the requested changes, in the order to run them"""
     commands = []
+    if engine is not None:
+        # One command, so the engine loads straight in that language and voice
+        command = f"!engine {engine}"
+        if language is not None:
+            command += f" {language}"
+        if voice is not None:
+            command += f" {parse_voice(voice, engine)[1]}"
+        commands.append(command)
+        language = voice = None
     if language is not None:
         commands.append(f"!lang {language}")
     if speed is not None:
@@ -221,7 +235,26 @@ def settings_commands(
     return commands
 
 
-def parse_args() -> tuple[Action, float | None, str | None, str | None, bool, bool]:
+def check_voice(voice: str, engine: str | None) -> tuple[tuple[str, ...], str | None]:
+    """(languages, error) of a voice or engine:voice, for the engine asked for or any
+
+    Without --engine the daemon's engine isn't known here, so a plain voice
+    is accepted if some engine has it.
+    """
+    voice_engine, name = parse_voice(voice, engine or "")
+    if engine is not None and voice_engine != engine:
+        return (), f"Voice '{voice}' is not a {ENGINES[engine].name} voice"
+    candidates = [voice_engine] if voice_engine in ENGINES else list(ENGINES)
+    for engine_id in candidates:
+        languages = voice_languages(engine_id, name)
+        if languages:
+            return languages, None
+    return (), f"Invalid voice '{voice}'"
+
+
+def parse_args() -> tuple[
+    Action, float | None, str | None, str | None, bool, bool, str | None
+]:
     """Parse command-line arguments"""
     parser = argparse.ArgumentParser(
         description="Interact with kokorodoki daemon",
@@ -255,10 +288,16 @@ def parse_args() -> tuple[Action, float | None, str | None, str | None, bool, bo
         help=f"Change language ('{DEFAULT_LANGUAGE}' for American English)",
     )
     parser.add_argument(
+        "--engine",
+        type=str,
+        choices=engine_ids(),
+        help="Change the TTS engine (sent before the language and voice)",
+    )
+    parser.add_argument(
         "--voice",
         "-v",
         type=str,
-        help="Change voice",
+        help="Change voice, or engine:voice",
     )
     parser.add_argument(
         "--speed",
@@ -324,29 +363,39 @@ def parse_args() -> tuple[Action, float | None, str | None, str | None, bool, bo
         sys.exit(0)
 
     if args.list_voices is not False:
-        display_voices(args.list_voices)
+        display_voices(args.list_voices, args.engine or "kokoro")
         sys.exit(0)
 
     languages = get_language_map()
-    voices = get_voices()
 
-    if args.language is None and args.voice is not None:
-        args.language = args.voice[0]
-    elif args.language is not None and args.language not in languages:
+    if args.language is not None and args.language not in languages:
         print(f"Error: Invalid language '{args.language}'")
         display_languages()
         sys.exit(1)
 
     if args.voice is not None:
-        if args.voice not in voices:
-            print(f"Error: Invalid voice '{args.voice}'")
-            display_voices()
+        voice_langs, error = check_voice(args.voice, args.engine)
+        if error is not None:
+            print(f"Error: {error}")
+            display_voices(engine_id=args.engine or "kokoro")
             sys.exit(1)
-        if not args.voice.startswith(args.language):
-            print(
-                f"Error: Voice '{args.voice}' is not made for language '{get_language_map()[args.language]}'"
+        # Without an engine the daemon's isn't known: it resolves a plain voice
+        known = args.engine is not None or parse_voice(args.voice, "")[0] in ENGINES
+        if not known:
+            voice_langs = tuple(
+                lang
+                for engine_id in ENGINES
+                for lang in voice_languages(engine_id, args.voice)
             )
-            display_voices()
+        # A voice that reads several languages keeps the daemon's
+        if args.language is None:
+            if known and len(voice_langs) == 1:
+                args.language = voice_langs[0]
+        elif args.language not in voice_langs:
+            print(
+                f"Error: Voice '{args.voice}' is not made for language '{languages[args.language]}'"
+            )
+            display_voices(engine_id=args.engine or "kokoro")
             sys.exit(1)
 
     if args.speed is not None and not MIN_SPEED <= args.speed <= MAX_SPEED:
@@ -359,7 +408,15 @@ def parse_args() -> tuple[Action, float | None, str | None, str | None, bool, bo
     )
 
     PORT = args.port
-    return (action, args.speed, args.language, args.voice, args.status, args.clipboard)
+    return (
+        action,
+        args.speed,
+        args.language,
+        args.voice,
+        args.status,
+        args.clipboard,
+        args.engine,
+    )
 
 
 def send(
@@ -369,13 +426,14 @@ def send(
     voice: str | None,
     status: bool,
     clipboard: bool,
+    engine: str | None = None,
 ) -> None:
     "Send commands or clipboard."
     if action in ACTION_COMMANDS:
         send_action(ACTION_COMMANDS[action])
         return
 
-    commands = settings_commands(speed, language, voice, status)
+    commands = settings_commands(speed, language, voice, status, engine)
     if not commands:
         send_text(clipboard)
         return

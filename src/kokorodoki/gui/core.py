@@ -11,6 +11,7 @@ from bisect import bisect_right
 from dataclasses import dataclass
 
 from kokorodoki.config import IMAGE_EXTENSIONS
+from kokorodoki.ocr import is_oom_text
 
 # Colour tokens per theme (see the design notes). All solid hex values, so Qt
 # never has to blend them; "map-read" is accent mixed 45% into line.
@@ -123,11 +124,185 @@ class Engine:
     description: str
     # Engines that can copy a voice get "Your voices" and "Add a voice"
     can_clone: bool = False
+    # Where it runs when it isn't the one loaded ("" when it depends)
+    device: str = ""
 
 
-# The one list of engines; the voice sheet and About read it. New engines are
-# added here (with their loader in gui.py) in the next phase.
-ENGINES = [Engine("kokoro", "Kokoro", "Most natural voices, GPU or CPU")]
+# The one list of engines; the voice sheet and About read it
+ENGINES = [
+    Engine("kokoro", "Kokoro", "Most natural voices, 9 languages"),
+    Engine("paradee", "Paradee", "Tiny and fast, 5 languages", device="CPU"),
+    Engine("pocket", "Pocket TTS", "Expressive voices, 7 languages", True),
+]
+# Hugging Face repos each engine downloads, to tell whether it ever ran here
+ENGINE_REPOS = {
+    "kokoro": ("hexgrad/Kokoro-82M",),
+    "paradee": ("sahilmahendrakar/Paradee-8M-v1.3",),
+    "pocket": ("kyutai/pocket-tts", "kyutai/pocket-tts-without-voice-cloning"),
+}
+SPEED_TIP = "Speed ([ and ])"
+STRETCH_TIP = "Speed ([ and ]). Stretched; may sound a little less natural above 1.5×"
+# What "Add a voice" asks the user to agree to, word for word from the design
+CONSENT_TEXT = (
+    "I am this person, or I have their clear permission to copy their voice. "
+    "I will not use it to pretend to be someone, or to make recordings that look "
+    "real. (Kyutai's terms for Pocket TTS forbid cloning without consent.)"
+)
+# A recording must be this long; it stops by itself at the most
+RECORD_MIN_SECONDS = 10
+RECORD_MAX_SECONDS = 30
+# Read aloud while recording; Pocket's languages, English for the rest
+READ_ALOUD = {
+    "a": (
+        "The morning train was late again, so I walked along the river instead. "
+        "The water was calm, a few boats were tied up by the bridge, and somebody "
+        "was playing a guitar on a bench. I stopped to listen for a while, then "
+        "bought a coffee and read the news until the next train came."
+    ),
+    "f": (
+        "Le train du matin avait encore du retard, alors j'ai marché le long de la "
+        "rivière. L'eau était calme, quelques bateaux étaient amarrés près du pont, "
+        "et quelqu'un jouait de la guitare sur un banc. Je me suis arrêté pour "
+        "écouter, puis j'ai pris un café en attendant le train suivant."
+    ),
+    "e": (
+        "El tren de la mañana volvió a llegar tarde, así que caminé junto al río. "
+        "El agua estaba tranquila, había algunas barcas atadas cerca del puente y "
+        "alguien tocaba la guitarra en un banco. Me quedé escuchando un rato y "
+        "luego tomé un café mientras esperaba el siguiente tren."
+    ),
+    "de": (
+        "Der Zug am Morgen hatte wieder Verspätung, also bin ich am Fluss entlang "
+        "gegangen. Das Wasser war ruhig, ein paar Boote lagen an der Brücke, und "
+        "jemand spielte auf einer Bank Gitarre. Ich blieb eine Weile stehen und "
+        "trank dann einen Kaffee, bis der nächste Zug kam."
+    ),
+    "i": (
+        "Il treno del mattino era di nuovo in ritardo, così ho camminato lungo il "
+        "fiume. L'acqua era calma, alcune barche erano legate vicino al ponte e "
+        "qualcuno suonava la chitarra su una panchina. Mi sono fermato ad "
+        "ascoltare, poi ho preso un caffè aspettando il treno successivo."
+    ),
+    "p": (
+        "O comboio da manhã voltou a atrasar, por isso caminhei ao longo do rio. "
+        "A água estava calma, alguns barcos estavam presos perto da ponte e alguém "
+        "tocava guitarra num banco. Parei para ouvir um pouco e depois tomei um "
+        "café enquanto esperava pelo comboio seguinte."
+    ),
+    "nl": (
+        "De ochtendtrein was weer te laat, dus ik liep langs de rivier. Het water "
+        "was rustig, er lagen een paar boten bij de brug en iemand speelde gitaar "
+        "op een bankje. Ik bleef even luisteren en dronk daarna een koffie tot de "
+        "volgende trein kwam."
+    ),
+}
+# A new voice says this once it is made, and the play button says it again
+SAMPLE_TEXT = {
+    "a": "Hello, this is how I sound now. Shall we read something together?",
+    "b": "Hello, this is how I sound now. Shall we read something together?",
+    "f": "Bonjour, voici ma nouvelle voix. On lit quelque chose ensemble ?",
+    "e": "Hola, así suena mi nueva voz. ¿Leemos algo juntos?",
+    "de": "Hallo, so klingt meine neue Stimme. Wollen wir etwas zusammen lesen?",
+    "i": "Ciao, questa è la mia nuova voce. Leggiamo qualcosa insieme?",
+    "p": "Olá, esta é a minha nova voz. Vamos ler alguma coisa juntos?",
+    "nl": "Hallo, zo klinkt mijn nieuwe stem. Zullen we samen iets lezen?",
+}
+
+
+def read_aloud_text(language: str) -> str:
+    """The passage to read while recording, English when the language has none"""
+    if language == "b":
+        language = "a"
+    return READ_ALOUD.get(language, READ_ALOUD["a"])
+
+
+def sample_text(language: str) -> str:
+    return SAMPLE_TEXT.get(language, SAMPLE_TEXT["a"])
+
+
+def engine_note(
+    engine_id: str, installed: bool, downloaded: bool, download: str
+) -> tuple[str, str]:
+    """The second line of an engine row and its tooltip: not installed, or the first download"""
+    if not installed:
+        # Imported here: the registry only when the sheet is shown
+        from kokorodoki.engines import install_commands
+
+        source, tool = install_commands(engine_id)
+        return (
+            "Not installed",
+            f"Install it, then restart:\n{source}  (source checkout)\n{tool}",
+        )
+    if not downloaded and download:
+        return f"Downloads {download} the first time", ""
+    return "", ""
+
+
+def engine_badges(engine: Engine, current: bool, device: str) -> list[str]:
+    """Badges of an engine row: where it runs, and whether it copies voices"""
+    where = (device or "…") if current else engine.device
+    badges = [where] if where else []
+    if engine.can_clone:
+        badges.append("Copies a voice")
+    return badges
+
+
+def start_settings(
+    saved: dict[str, str],
+    engine_id: str,
+    language: str,
+    voice: str,
+    chosen: frozenset[str] | set[str] = frozenset(),
+    installed=None,
+) -> tuple[str, str, str]:
+    """(engine, language, voice) to start the GUI with: the command line, then the saved ones
+
+    saved holds "engine", "language/<engine>" and "voice/<engine>". A saved
+    engine that isn't installed (or unknown) gives Kokoro; a saved language
+    or voice the engine can't use gives its default.
+    """
+    from kokorodoki.config import DEFAULT_ENGINE
+    from kokorodoki.engines import ENGINES as REGISTRY
+    from kokorodoki.engines import default_voice, is_installed, voice_language
+
+    installed = installed or is_installed
+    if not ({"engine", "voice"} & set(chosen)):
+        wanted = saved.get("engine") or engine_id
+        if wanted not in REGISTRY or not installed(wanted):
+            wanted = DEFAULT_ENGINE
+        if "language" in chosen and language not in REGISTRY[wanted].languages:
+            # A language asked for on the command line beats the saved engine
+            wanted = engine_id
+        if wanted != engine_id:
+            engine_id = wanted
+            voice = ""
+    if not ({"language", "voice"} & set(chosen)):
+        language = saved.get(f"language/{engine_id}") or language
+    if "voice" not in chosen:
+        voice = saved.get(f"voice/{engine_id}") or voice
+    info = REGISTRY[engine_id]
+    if language not in info.languages:
+        language = info.languages[0]
+    if voice_language(engine_id, voice, language) != language:
+        voice = default_voice(engine_id, language) or ""
+    return engine_id, language, voice
+
+
+def engine_settings(
+    saved: dict[str, str], engine_id: str, language: str
+) -> tuple[str, str | None]:
+    """The language and voice to switch an engine to: its saved ones, else the current language"""
+    from kokorodoki.engines import ENGINES as REGISTRY
+    from kokorodoki.engines import default_voice, voice_language
+
+    info = REGISTRY[engine_id]
+    wanted = saved.get(f"language/{engine_id}") or language
+    if wanted not in info.languages:
+        wanted = language if language in info.languages else info.languages[0]
+    voice = saved.get(f"voice/{engine_id}")
+    if not voice or voice_language(engine_id, voice, wanted) != wanted:
+        voice = default_voice(engine_id, wanted)
+    return wanted, voice
 
 
 def parse_theme(value: str | int | None) -> str | None:
@@ -357,6 +532,94 @@ def sentence_weights(
     ]
 
 
+class SentenceTimes:
+    """The seconds at 1× of the chunks heard, by sentence and part, for the time bar
+
+    Each sentence keeps the chunks of its latest reading only: a new session
+    or generation drops its parts from the first one it makes again, so
+    chunks made by another engine, speed or chunking never add up. A sentence
+    not heard to its end counts its timed chunks plus an estimate of the rest.
+    """
+
+    def __init__(self):
+        self.parts: dict[int, dict[int, float]] = {}
+        # (session, generation) that last timed each sentence
+        self.runs: dict[int, tuple[int, int]] = {}
+        # Spoken words of each sentence covered by its timed chunks
+        self.ends: dict[int, int] = {}
+        # Sentences heard to their end
+        self.whole: set[int] = set()
+        # Sentences whose chunks covered every spoken word, and those of them
+        # already counted by the speaking rate
+        self.complete: set[int] = set()
+        self.counted: set[int] = set()
+        # Bumped on every change, so the layout knows when to redo the weights
+        self.version = 0
+
+    def reset(self) -> None:
+        """Forget every timing (another text, split or engine)"""
+        self.__init__()
+
+    def add(
+        self,
+        index: int,
+        part: int,
+        seconds: float,
+        run: tuple[int, int],
+        end_word: int = 0,
+        words: int = 0,
+    ) -> None:
+        """Time a chunk of sentence index; words is the sentence's spoken word count"""
+        times = self.parts.setdefault(index, {})
+        if run > self.runs.get(index, (-1, -1)):
+            for old in [old for old in times if old >= part]:
+                del times[old]
+            self.runs[index] = run
+            self.whole.discard(index)
+            self.complete.discard(index)
+            self.counted.discard(index)
+            self.ends[index] = 0
+        times[part] = seconds
+        end = max(self.ends.get(index, 0), end_word)
+        self.ends[index] = end
+        if words and end >= words:
+            self.whole.add(index)
+            self.complete.add(index)
+        self.version += 1
+
+    def heard(self, index: int) -> float | None:
+        """Seconds at 1× of sentence index if all its chunks were timed, once per reading"""
+        if index not in self.complete or index in self.counted:
+            return None
+        self.counted.add(index)
+        return sum(self.parts[index].values())
+
+    def finish(self, index: int) -> None:
+        """Mark sentence index as heard to its end"""
+        if index in self.parts and index not in self.whole:
+            self.whole.add(index)
+            self.version += 1
+
+    def durations(
+        self, lengths: list[int], words: list[int], rate: float
+    ) -> dict[int, float]:
+        """Seconds at 1× of each timed sentence; lengths and words are per sentence"""
+        result = {}
+        for index, times in self.parts.items():
+            timed = sum(times.values())
+            if index in self.whole or index >= len(lengths):
+                result[index] = timed
+                continue
+            estimate = lengths[index] / max(rate, 0.1)
+            total = words[index] if index < len(words) else 0
+            share = min(1.0, self.ends.get(index, 0) / total) if total else 0.0
+            if share > 0:
+                result[index] = timed + estimate * (1 - share)
+            else:
+                result[index] = max(timed, estimate)
+        return result
+
+
 def format_clock(seconds: float) -> str:
     """A time as a media player shows it: 00:05, or 1:02:03 past an hour"""
     total = max(0, round(seconds))
@@ -392,7 +655,7 @@ def short_error(error: str, limit: int = 80) -> str:
     """A short, plain reason for an error, without technical detail"""
     text = (error or "").strip()
     lower = text.lower()
-    if "out of memory" in lower:
+    if is_oom_text(lower):
         return "out of memory"
     if "no space left" in lower:
         return "the disk is full"
@@ -593,29 +856,46 @@ def step_speed(speed: float, step: float, low: float, high: float) -> float:
     return round(min(high, max(low, speed + step)), 1)
 
 
+# Kokoro-style ids: language letter, f or m, then the name (af_heart)
+KOKORO_VOICE = re.compile(r"^[a-z][fm]_")
+
+
 def voice_name(voice: str) -> str:
-    """Friendly name of a voice id, e.g. af_heart -> Heart"""
-    name = voice.split("_", 1)[-1]
+    """Friendly name of a voice id, e.g. af_heart -> Heart, user:grand_pa -> Grand Pa"""
+    if voice.startswith("user:"):
+        name = voice.removeprefix("user:")
+    elif KOKORO_VOICE.match(voice):
+        name = voice.split("_", 1)[-1]
+    else:
+        name = voice
     return name.replace("_", " ").title()
 
 
 def voice_groups(
-    voices: list[str], language: str, query: str = ""
+    voices: list[str], language: str, query: str = "", engine_id: str = "kokoro"
 ) -> list[tuple[str, list[str]]]:
-    """Voices of a language grouped by female and male, filtered by a search"""
+    """An engine's voices that read a language, by female, male, other and the user's"""
+    # Imported here: the registry reads the voice store for cloned voices
+    from kokorodoki.engines import voice_languages
+
     query = query.strip().lower()
     matches = [
         voice
         for voice in voices
-        if voice.startswith(language)
-        and (not query or query in voice.lower() or query in voice_name(voice).lower())
+        if (not query or query in voice.lower() or query in voice_name(voice).lower())
+        and language in voice_languages(engine_id, voice)
     ]
+    users = [voice for voice in matches if voice.startswith("user:")]
+    built_in = [voice for voice in matches if voice not in users]
+    kokoro_style = [voice for voice in built_in if KOKORO_VOICE.match(voice)]
     groups = []
+    if users:
+        groups.append((f"Your voices, {len(users)}", users))
     for code, title in (("f", "Female voices"), ("m", "Male voices")):
-        members = [voice for voice in matches if voice[1:2] == code]
+        members = [voice for voice in kokoro_style if voice[1:2] == code]
         if members:
             groups.append((f"{title}, {len(members)}", members))
-    others = [voice for voice in matches if voice[1:2] not in ("f", "m")]
+    others = [voice for voice in built_in if voice not in kokoro_style]
     if others:
         groups.append((f"Other voices, {len(others)}", others))
     return groups

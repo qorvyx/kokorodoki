@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QObject, QSettings, QSize, Qt, QTimer, QUrl, Signal
@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QAbstractSlider,
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -49,6 +50,7 @@ from PySide6.QtWidgets import (
 )
 
 from kokorodoki.config import (
+    DEFAULT_ENGINE,
     IMAGE_EXTENSIONS,
     MAX_SPEED,
     MIN_SPEED,
@@ -58,18 +60,25 @@ from kokorodoki.config import (
     WINDOW_SIZE,
     get_version,
 )
+from kokorodoki.engines.base import NoEngine
+from kokorodoki.gui.clone import AccessDialog, AddVoiceDialog
 from kokorodoki.gui.core import (
     DEFAULT_MAP_MODE,
     DEFAULT_TEXT_SIZE,
+    ENGINE_REPOS,
     MAP_MODES,
     READING_FONTS,
+    SPEED_TIP,
+    STRETCH_TIP,
     TEXT_SIZES,
     THEME_CHOICES,
     THEMES,
     UI_FONTS,
+    SentenceTimes,
     SpeakingRate,
     align_words,
     avatar_colours,
+    engine_settings,
     error_banner,
     format_clock,
     format_speed,
@@ -80,6 +89,7 @@ from kokorodoki.gui.core import (
     pick_font,
     progress_text,
     resolve_theme,
+    sample_text,
     seek_point,
     sentence_at,
     sentence_spans,
@@ -87,6 +97,7 @@ from kokorodoki.gui.core import (
     short_error,
     single_key_action,
     span_starts,
+    start_settings,
     step_speed,
     time_at,
     timed_word,
@@ -121,7 +132,7 @@ from kokorodoki.languages import get_language_map
 from kokorodoki.ocr import OcrReader, ocr_text
 from kokorodoki.protocol import check_image
 from kokorodoki.srt import parse_srt_file
-from kokorodoki.text import split_text_to_sentences
+from kokorodoki.text import split_text_to_sentences, spoken_text
 
 # Bundled fonts (Literata, Atkinson Hyperlegible Next; SIL OFL 1.1, with their
 # licence files) are loaded from here when present, else system fonts are used
@@ -132,19 +143,20 @@ EMPTY_LEAD = (
     "An article, a chapter, subtitles or a screenshot. Everything is read on "
     "this computer, nothing is sent anywhere."
 )
+EXPORT_BUSY = "An audio export is running; copy a voice once it ends."
+LANGUAGE_BUSY = "An audio export is running; change the language once it ends."
 TEXT_FILTER = "*.txt *.md *.srt"
 IMAGE_FILTER = " ".join(f"*{ext}" for ext in IMAGE_EXTENSIONS)
 # Widest the empty state gets, in px
 EMPTY_WIDTH = 640
 # Milliseconds after the last keystroke before the text is split into sentences
 ANALYSE_DELAY = 400
-# Sentences not timed for the speaking rate after a speed change: the player
-# still has chunks queued that were made at the old speed
-SPEED_SETTLE_SENTENCES = 10
 # Milliseconds between checks of the word being spoken
 WORD_TICK = 40
 # Milliseconds between updates of the time bar while reading
 CLOCK_TICK = 250
+# Seconds playback waits for audio before the spinner is asked for
+WAIT_SPINNER = 0.6
 # Milliseconds a speed must hold before the queued audio is made again
 SPEED_REGENERATE_DELAY = 500
 # The app icon, made by the logo work; used when present
@@ -164,6 +176,8 @@ class Analysis:
     lengths: list[int]
     # The text it was made from
     text: str = ""
+    # Each sentence's spoken word count
+    words: list[int] = field(default_factory=list)
 
 
 class Bridge(QObject):
@@ -176,9 +190,40 @@ class Bridge(QObject):
     export_done = Signal(int, str, str)
     loaded = Signal(object)
     load_failed = Signal(str)
+    # engine id, error ("" when it loaded), kind of error ("busy", "lost", "")
+    engine_loaded = Signal(str, str, str)
+    work_status = Signal(str)
+    # voice id, error, kind of error ("access" when the token steps are needed)
+    voice_made = Signal(str, str, str)
+    ungated_found = Signal(str)
+    preview_done = Signal(str)
     language_loaded = Signal(str, str)
     analysed = Signal(int, object)
     ocr_done = Signal(int, str, str, str)
+
+
+def hf_token_present() -> bool:
+    """Whether a Hugging Face token is set up; the app only asks, never stores it"""
+    try:
+        from huggingface_hub import get_token
+    except ImportError:
+        return False
+    return get_token() is not None
+
+
+def play_clip(audio, rate: int) -> None:
+    """Play a short clip to the end on the default output (voice samples)"""
+    import sounddevice as sd
+
+    sd.play(audio, rate)
+    sd.wait()
+
+
+def stop_clip() -> None:
+    """Cut a voice sample short"""
+    sd = sys.modules.get("sounddevice")
+    if sd is not None and hasattr(sd, "stop"):
+        sd.stop()
 
 
 def load_fonts() -> list[str]:
@@ -248,8 +293,36 @@ class MainWindow(QMainWindow):
         self.bridge = Bridge()
         self.icons = Icons()
         self.player = player
+        self.engine_id = getattr(args, "engine", None) or DEFAULT_ENGINE
         self.language = args.language
         self.voice = args.voice
+        if player is None:
+            # The saved engine, language and voice, unless the command line chose
+            saved = {
+                key: str(prefs.value(key))
+                for key in prefs.allKeys()
+                if key == "engine" or key.startswith(("voice/", "language/"))
+            }
+            self.engine_id, self.language, self.voice = start_settings(
+                saved,
+                self.engine_id,
+                self.language,
+                self.voice,
+                getattr(args, "chosen", frozenset()),
+            )
+        else:
+            self.engine_id = getattr(player.engine, "id", self.engine_id)
+        # The engine being switched to in the worker, None when none is
+        self.pending_engine: str | None = None
+        # What the worker says it is doing while it loads
+        self.load_status = ""
+        # Whether each engine's packages are there, looked up when the sheet opens
+        self.installed: dict[str, bool] | None = None
+        self.add_dialog: AddVoiceDialog | None = None
+        # Voice samples: the voice playing or being previewed, and a cut-off switch
+        self.sample_voice: str | None = None
+        self.previewing: str | None = None
+        self.sample_cancel = threading.Event()
         self.speed = args.speed
         self.device_label = ""
         self.loading = False
@@ -280,19 +353,18 @@ class MainWindow(QMainWindow):
         # First shown word of each (sentence, part) chunk, for the next part
         self.part_words: dict[tuple[int, int], int] = {}
         # Seconds at 1× of each chunk heard, by sentence and part, for the map
-        self.chunk_times: dict[int, dict[int, float]] = {}
+        self.times = SentenceTimes()
+        # The sentences the times belong to
+        self.timed_sentences: list[str] = []
+        # The same for the sentence read from a clicked word, which isn't timed whole
+        self.offset_times: dict[int, float] = {}
         self.map_key = None
         # Each sentence's seconds at 1×, as the time bar and map lay them out
         self.weights: list[float] = []
         # (sentence, ChunkInfo) of the chunk being played, for the time bar
         self.playing_chunk: tuple[int, object] | None = None
-        # The real speaking rate, timed from sentence to sentence; rate_mark is
-        # (sentence, monotonic time, speed) of the sentence being timed
+        # The real speaking rate at 1×, learned from the chunks of sentences heard
         self.rate = SpeakingRate()
-        self.rate_mark: tuple[int, float, float] | None = None
-        # Sentences still to skip after a speed change: chunks made at the old
-        # speed are still queued
-        self.rate_settle = 0
         self.ocr_token = 0
         self.reader = OcrReader(self.language)
         # Set when the image being read moved to the CPU
@@ -301,12 +373,16 @@ class MainWindow(QMainWindow):
         self.ocr_cpu_before = False
         self.export_token = 0
         self.export_stop: threading.Event | None = None
+        # (sentence, paused) to read on from once a language's model is loaded
+        self.language_resume: tuple[int, bool] | None = None
         self.export_thread: threading.Thread | None = None
         self.doc_name = "New text"
         self.quitting = False
         self.play_icons: dict = {}
         # Long waits under way, by kind, with their labels; the spinner shows the last
         self.waits: dict[str, str] = {}
+        # When playback began waiting for audio, None while it plays
+        self.wait_since: float | None = None
 
         self.theme_choice = args.theme or prefs.value("theme", "evening")
         if self.theme_choice not in THEME_CHOICES:
@@ -664,7 +740,7 @@ class MainWindow(QMainWindow):
         chip = QLabel()
         self.icons.set(chip, "chip", "muted", 15)
         layout.addWidget(chip)
-        self.status_engine = label("Kokoro", "StatusEngine")
+        self.status_engine = label(self.engine_name(), "StatusEngine")
         layout.addWidget(self.status_engine)
         return status
 
@@ -675,6 +751,11 @@ class MainWindow(QMainWindow):
         bridge.loaded.connect(self.on_loaded)
         bridge.load_failed.connect(self.on_load_failed)
         bridge.language_loaded.connect(self.on_language_loaded)
+        bridge.engine_loaded.connect(self.on_engine_loaded)
+        bridge.work_status.connect(self.on_work_status)
+        bridge.voice_made.connect(self.on_voice_made)
+        bridge.ungated_found.connect(self.offer_ungated_delete)
+        bridge.preview_done.connect(self.on_preview_done)
         bridge.analysed.connect(self.on_analysed)
         bridge.ocr_done.connect(self.on_ocr_done)
         bridge.ocr_on_cpu.connect(self.on_ocr_on_cpu)
@@ -695,6 +776,10 @@ class MainWindow(QMainWindow):
         self.settings_button.clicked.connect(self.open_settings)
         self.sheet.voice_chosen.connect(self.change_voice)
         self.sheet.language_chosen.connect(self.change_language)
+        self.sheet.engine_chosen.connect(self.change_engine)
+        self.sheet.add_voice_requested.connect(self.open_add_voice)
+        self.sheet.preview_requested.connect(self.preview_voice)
+        self.sheet.delete_requested.connect(self.delete_voice)
         self.sheet.close_requested.connect(self.close_sheet)
         hints = QGuiApplication.styleHints()
         hints.colorSchemeChanged.connect(lambda scheme: self.apply_theme())
@@ -858,12 +943,11 @@ class MainWindow(QMainWindow):
         if self.empty_text():
             lengths = []
         rate = round(self.rate.rate, 1)
-        key = (id(lengths), len(lengths), self.map_mode, rate, self.timed_count())
+        key = (id(lengths), len(lengths), self.map_mode, rate, self.times.version)
         if key != self.map_key:
             self.map_key = key
-            durations = {
-                index: sum(parts.values()) for index, parts in self.chunk_times.items()
-            }
+            words = analysis.words if analysis is not None else []
+            durations = self.times.durations(lengths, words, rate)
             self.weights = sentence_weights(lengths, durations, rate)
             self.map.set_lengths(sentence_weights(lengths, durations, rate, True))
         timed = self.map_mode == "time"
@@ -872,7 +956,8 @@ class MainWindow(QMainWindow):
         self.map.setVisible(not timed)
         self.where.setVisible(not timed)
         self.update_clock()
-        if timed and self.state() == "playing":
+        # It also watches for waits on audio, so it runs while playing in any mode
+        if self.state() == "playing":
             self.clock_timer.start()
         else:
             self.clock_timer.stop()
@@ -893,14 +978,15 @@ class MainWindow(QMainWindow):
         self.chip_avatar.set_voice(name[:1], avatar_colours(self.voice))
         self.chip_name.setText(name)
         language = get_language_map().get(self.language, self.language)
-        self.chip_engine.setText(f"Kokoro, {language}")
+        engine_name = self.engine_name()
+        self.chip_engine.setText(f"{engine_name}, {language}")
         if self.chip.property("open") != self.sheet.isVisible():
             self.chip.setProperty("open", self.sheet.isVisible())
             self.chip.style().unpolish(self.chip)
             self.chip.style().polish(self.chip)
-        engine = "Kokoro"
-        if self.device_label:
-            engine = f"Kokoro on {self.device_label}"
+        engine = engine_name
+        if self.device_label and not self.no_engine():
+            engine = f"{engine_name} on {self.device_label}"
         self.status_engine.setText(engine)
 
     def elapsed_seconds(self) -> float:
@@ -912,16 +998,57 @@ class MainWindow(QMainWindow):
         chunk = self.playing_chunk
         if chunk is not None and chunk[0] == index:
             info = chunk[1]
-            parts = self.chunk_times.get(index, {})
-            within = sum(time for part, time in parts.items() if part < info.part)
-            position_of = getattr(self.player, "chunk_position", None)
-            position = position_of() if position_of is not None else None
-            if position is not None:
-                within += position * info.speed
+            parts = self.times.parts.get(index, {})
+            if self.from_word(index):
+                # Read from a word: the words before it count as heard
+                within = self.weights[index] * self.word_share(index)
+                parts = self.offset_times
+            within += sum(time for part, time in parts.items() if part < info.part)
+            position = self.chunk_position()
+            # Between chunks the last one was heard whole: the clock holds there
+            within += (info.duration if position is None else position) * info.speed
         return time_at(self.weights, index, within)
+
+    def from_word(self, index: int) -> bool:
+        """Whether sentence index is the one read from a clicked word"""
+        return index == self.offset and self.start_char is not None
+
+    def word_share(self, index: int) -> float:
+        """How far into sentence index (0 to 1) the clicked word is"""
+        analysis = self.analysis
+        if analysis is None or not 0 <= index < len(analysis.spans):
+            return 0.0
+        span = analysis.spans[index]
+        if span is None or span[1] <= span[0] or self.start_char is None:
+            return 0.0
+        return max(0.0, min(1.0, (self.start_char - span[0]) / (span[1] - span[0])))
+
+    def chunk_position(self) -> float | None:
+        position_of = getattr(self.player, "chunk_position", None)
+        return position_of() if position_of is not None else None
+
+    def check_waiting(self) -> None:
+        """The spinner while playback waits for audio still being made"""
+        waiting = (
+            self.session_active
+            and self.playing_chunk is not None
+            and self.state() == "playing"
+            and self.chunk_position() is None
+        )
+        if not waiting:
+            self.wait_since = None
+            if "wait" in self.waits:
+                self.idle("wait")
+            return
+        now = time.monotonic()
+        if self.wait_since is None:
+            self.wait_since = now
+        elif now - self.wait_since >= WAIT_SPINNER and "wait" not in self.waits:
+            self.busy("wait", "Making the next part…")
 
     def update_clock(self) -> None:
         """Elapsed and total time on each side of the time bar"""
+        self.check_waiting()
         if self.map_mode != "time":
             return
         speed = max(self.speed, 0.1)
@@ -947,9 +1074,9 @@ class MainWindow(QMainWindow):
                 start_char = words[word][0]
         self.jump_to(index, None, start_char)
 
-    def timed_count(self) -> int:
-        """How many chunks were timed, so the map knows when to lay out again"""
-        return sum(len(parts) for parts in self.chunk_times.values())
+    @property
+    def chunk_times(self) -> dict[int, dict[int, float]]:
+        return self.times.parts
 
     def set_map_mode(self, mode: str) -> None:
         self.map_mode = mode
@@ -980,46 +1107,570 @@ class MainWindow(QMainWindow):
             self.set_status(status, "muted")
         self.refresh()
         if self.sheet.isVisible():
-            self.sheet.set_state(self.language, self.voice, self.device_label, loading)
+            self.sheet_state(loading)
 
     # ----- Engine loading (worker thread) -----
 
     def load_engine(self) -> None:
-        """Load Kokoro in a thread; only the status line says so"""
+        """Load the engine in a thread; only the status line says so"""
         self.hide_error()
-        self.set_loading(True, "Loading Kokoro…", spin=False)
-        threading.Thread(target=self._load_engine, daemon=True).start()
+        info = self.engine_info()
+        if info is not None and info.cloning:
+            # Before the first download, as when the engine is picked in the sheet
+            if self.ask_cloning(info.id) == "cancel":
+                self.engine_id = DEFAULT_ENGINE
+                self.language, self.voice = engine_settings(
+                    self.saved_settings(), DEFAULT_ENGINE, self.language
+                )
+                self.reader.set_language(self.language)
+        self.set_loading(True, f"Loading {self.engine_name()}…", spin=False)
+        cloning = self.prefs.value(f"{self.engine_id}/cloning", "")
+        threading.Thread(target=self._load_engine, args=(cloning,), daemon=True).start()
 
-    def _load_engine(self) -> None:
+    def _load_engine(self, cloning: str = "") -> None:
+        engine_id = self.engine_id
         try:
             from kokorodoki import run
 
-            pipeline = run.load_pipeline(self.language, self.args.device)
+            try:
+                if cloning in ("cloning", "read"):
+                    from kokorodoki.engines import pocket
+
+                    pocket.set_cloning_wanted(cloning == "cloning")
+                engine = run.load_engine(engine_id, self.language, self.args.device)
+            except Exception as e:
+                # A saved engine that no longer loads: Kokoro instead
+                if engine_id == DEFAULT_ENGINE or "engine" in getattr(
+                    self.args, "chosen", ()
+                ):
+                    raise
+                print(f"Couldn't load {self.engine_name()}: {e}; using Kokoro")
+                self.engine_id = engine_id = DEFAULT_ENGINE
+                self.language, self.voice = engine_settings(
+                    {}, engine_id, self.language
+                )
+                engine = run.load_engine(engine_id, self.language, self.args.device)
+                self.reader.set_language(self.language)
             from kokorodoki.player import TTSPlayer
 
-            player = TTSPlayer(pipeline, self.language, self.voice, self.speed, False)
+            player = TTSPlayer(engine, self.language, self.voice, self.speed, False)
         except Exception as e:
-            print(f"Couldn't load Kokoro: {e}")
+            print(f"Couldn't load {self.engine_name()}: {e}")
             self.bridge.load_failed.emit(short_error(str(e) or type(e).__name__))
             return
         self.bridge.loaded.emit(player)
 
     def on_loaded(self, player) -> None:
         self.player = player
-        try:
-            gpu = player.pipeline.model.device.type == "cuda"
-        except AttributeError:
-            gpu = False
-        self.device_label = "GPU" if gpu else "CPU"
+        self.engine_id = getattr(player.engine, "id", self.engine_id)
+        self.show_device()
         self.update_about()
+        self.update_speed_tip()
         self.set_loading(False)
         self.set_status("Ready", "muted")
+        self.remember()
         self.analyse()
+        # Here, not in the worker: self.player is only set now
+        self.check_ungated()
+
+    def show_device(self) -> None:
+        gpu = getattr(self.player.engine, "device", "cpu") == "cuda"
+        self.device_label = "GPU" if gpu else "CPU"
+
+    def check_device(self) -> None:
+        """Show a move to the CPU made while reading, when the GPU ran out of memory"""
+        if getattr(self.player, "engine", None) is None:
+            return
+        was = self.device_label
+        self.show_device()
+        if was == "GPU" and self.device_label == "CPU":
+            self.update_about()
+            self.show_warning("GPU memory full", "Reading on the CPU, slower.")
 
     def on_load_failed(self, error: str) -> None:
         self.set_loading(False)
-        self.show_error("warn", "Couldn't load Kokoro", error, self.load_engine)
+        self.show_error(
+            "warn", f"Couldn't load {self.engine_name()}", error, self.load_engine
+        )
         self.set_status("The voice didn't load", "danger")
+
+    def on_work_status(self, text: str) -> None:
+        """A status line from the worker (loading, downloading)"""
+        text = text.rstrip(".…") + "…"
+        self.set_status(text, "muted")
+        if "load" in self.waits:
+            self.busy("load", text)
+        self.load_status = text
+        if self.sheet.isVisible():
+            self.sheet_state(self.loading)
+
+    def remember(self) -> None:
+        """Save the engine and its language and voice for the next start"""
+        engine_id = self.engine_id
+        self.prefs.setValue("engine", engine_id)
+        self.prefs.setValue(f"language/{engine_id}", self.language)
+        if self.voice:
+            self.prefs.setValue(f"voice/{engine_id}", self.voice)
+
+    def saved_settings(self) -> dict[str, str]:
+        return {
+            key: str(self.prefs.value(key))
+            for key in self.prefs.allKeys()
+            if key == "engine" or key.startswith(("voice/", "language/"))
+        }
+
+    def update_speed_tip(self) -> None:
+        """Engines without a speed input are stretched; the slider says so"""
+        info = self.engine_info()
+        stretched = info is not None and info.speed == "stretched"
+        self.speed_slider.setToolTip(STRETCH_TIP if stretched else SPEED_TIP)
+
+    # ----- Switching engines (worker thread) -----
+
+    def change_engine(self, engine_id: str) -> None:
+        """Switch to another engine: its saved language and voice, loaded in the worker"""
+        from kokorodoki.engines import ENGINES as ENGINE_TABLE
+        from kokorodoki.engines import engine_problem
+
+        if (
+            self.player is None
+            or self.loading
+            or engine_id == getattr(self.player.engine, "id", self.engine_id)
+        ):
+            return
+        problem = engine_problem(engine_id)
+        if problem is not None:
+            self.set_status(problem, "danger")
+            self.sheet_state(False)
+            return
+        name = ENGINE_TABLE[engine_id].name
+        if self.export_stop is not None:
+            self.show_warning(
+                f"{name} wasn't loaded",
+                "An audio export is running; change the engine once it ends.",
+            )
+            self.sheet_state(False)
+            return
+        cloning = None
+        if ENGINE_TABLE[engine_id].cloning:
+            cloning = self.ask_cloning(engine_id)
+            if cloning == "cancel":
+                self.sheet_state(False)
+                return
+        language, voice = engine_settings(
+            self.saved_settings(), engine_id, self.language
+        )
+        if self.session_active:
+            self.stop("")
+        self.stop_sample()
+        self.hide_error()
+        self.pending_engine = engine_id
+        self.load_status = f"Loading {name}"
+        self.set_loading(True, f"Loading {name}…")
+        threading.Thread(
+            target=self._change_engine,
+            args=(engine_id, language, voice, cloning),
+            daemon=True,
+        ).start()
+
+    def _change_engine(
+        self, engine_id: str, language: str, voice: str | None, cloning: str | None
+    ) -> None:
+        from kokorodoki.player import EngineBusy, EngineLoadError
+
+        try:
+            if cloning is not None:
+                from kokorodoki.engines import pocket
+
+                pocket.set_cloning_wanted(cloning == "cloning")
+            self.player.change_engine(
+                engine_id,
+                self.args.device,
+                self.bridge.work_status.emit,
+                language,
+                voice,
+            )
+            # Only once the player reads it, so OCR and speech never differ
+            self.reader.set_language(self.player.language)
+        except EngineBusy as e:
+            self.bridge.engine_loaded.emit(engine_id, str(e), "busy")
+            return
+        except EngineLoadError as e:
+            self.bridge.engine_loaded.emit(engine_id, str(e), "lost")
+            return
+        except Exception as e:
+            print(f"Couldn't load {engine_id}: {e}")
+            self.bridge.engine_loaded.emit(engine_id, str(e) or type(e).__name__, "")
+            return
+        self.bridge.engine_loaded.emit(engine_id, "", "")
+        self.check_ungated()
+
+    def on_engine_loaded(self, engine_id: str, error: str, kind: str) -> None:
+        from kokorodoki.engines import ENGINES as ENGINE_TABLE
+
+        name = ENGINE_TABLE[engine_id].name
+        self.pending_engine = None
+        player = self.player
+        if getattr(player.engine, "id", None) in ENGINE_TABLE:
+            self.engine_id = player.engine.id
+        self.language = player.language
+        self.voice = player.voice
+        self.show_device()
+        self.set_loading(False)
+        self.update_about()
+        self.update_speed_tip()
+        if error:
+            if kind == "busy":
+                self.show_warning(f"{name} wasn't loaded", short_error(error))
+            else:
+                self.show_error(
+                    "warn",
+                    f"Couldn't load {name}",
+                    short_error(error),
+                    lambda: self.change_engine(engine_id),
+                    "Retry",
+                )
+            self.set_status(f"Couldn't load {name}", "danger")
+            return
+        self.remember()
+        self.set_status(f"{name} ready", "muted")
+        # Another engine reads at another pace
+        self.times.reset()
+        self.reset_rate()
+        self.analysis = None
+        self.analyse()
+
+    def ask_cloning(self, engine_id: str) -> str | None:
+        """Before Pocket's first download: whether to fetch the weights that copy voices
+
+        Returns "cloning", "read", "cancel", or None when nothing needs asking
+        (a copy is downloaded already, or the answer was saved).
+        """
+        saved = self.prefs.value(f"{engine_id}/cloning", "")
+        if saved in ("cloning", "read"):
+            return str(saved)
+        if self.engine_downloaded(engine_id):
+            return None
+        choice = self.choose(
+            "Copy voices with Pocket TTS?",
+            "Pocket TTS downloads 219 MB for each language. It can also copy a voice "
+            "from a recording, which needs a different download of the same size "
+            "and a free Hugging Face account. Choose now, so it isn't downloaded twice.",
+            [
+                ("cancel", "Cancel"),
+                ("read", "Just read"),
+                ("cloning", "Copy voices too"),
+            ],
+        )
+        if choice == "cloning" and not self.cloning_access()[0]:
+            dialog = AccessDialog(self.icons, self.cloning_access, self)
+            if not self.run_dialog(dialog):
+                return "cancel"
+            choice = dialog.choice
+        if choice in ("cloning", "read"):
+            self.prefs.setValue(f"{engine_id}/cloning", choice)
+        return choice
+
+    def choose(self, title: str, text: str, choices: list[tuple[str, str]]) -> str:
+        """Ask with a few buttons, return the key of the one pressed (the first on Esc)"""
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setText(title)
+        box.setInformativeText(text)
+        buttons = {}
+        for key, text in choices:
+            role = (
+                QMessageBox.ButtonRole.RejectRole
+                if key == choices[0][0]
+                else QMessageBox.ButtonRole.AcceptRole
+            )
+            buttons[box.addButton(text, role)] = key
+        box.setDefaultButton(list(buttons)[-1])
+        box.exec()
+        return buttons.get(box.clickedButton(), choices[0][0])
+
+    def confirm(self, title: str, text: str, action: str) -> bool:
+        return self.choose(title, text, [("no", "Cancel"), ("yes", action)]) == "yes"
+
+    def run_dialog(self, dialog) -> bool:
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    def engine_downloaded(self, engine_id: str) -> bool:
+        """Whether an engine's model was ever downloaded (its HF cache folder exists)"""
+        try:
+            from huggingface_hub.constants import HF_HUB_CACHE
+        except ImportError:
+            return True
+        return any(
+            (Path(HF_HUB_CACHE) / ("models--" + repo.replace("/", "--"))).is_dir()
+            for repo in ENGINE_REPOS.get(engine_id, ())
+        )
+
+    def cloning_access(self) -> tuple[bool, str]:
+        """Whether copying a voice can go ahead, and what to say if not"""
+        engine = self.player.engine if self.player is not None else None
+        if getattr(engine, "can_clone", False) or hf_token_present():
+            return True, ""
+        return (
+            False,
+            "No Hugging Face token found yet. Sign in with hf auth login first.",
+        )
+
+    # ----- Your voices -----
+
+    def exporting(self) -> bool:
+        """Whether this window or the player has an audio export running"""
+        return self.export_stop is not None or (
+            self.player is not None and self.player.exporting()
+        )
+
+    def open_add_voice(self) -> None:
+        engine = self.player.engine if self.player is not None else None
+        if (
+            engine is None
+            or self.loading
+            or not getattr(engine, "supports_cloning", False)
+        ):
+            return
+        if self.exporting():
+            self.show_warning("No voice was copied", EXPORT_BUSY)
+            return
+        names = get_language_map()
+        languages = [(code, names.get(code, code)) for code in engine.languages()]
+        dialog = AddVoiceDialog(
+            self.icons,
+            languages,
+            self.language,
+            self.cloning_access()[0],
+            self.cloning_access,
+            engine.name,
+            self,
+        )
+        dialog.make_requested.connect(self.make_voice)
+        dialog.finished.connect(lambda _: setattr(self, "add_dialog", None))
+        self.add_dialog = dialog
+        self.close_sheet()
+        dialog.open()
+
+    def make_voice(self, request: dict) -> None:
+        """Copy a voice in the worker; the dialog shows how it goes"""
+        if self.player is None or not request.get("consent"):
+            return
+        if self.exporting():
+            # Loading the cloning weights would cut the export
+            if self.add_dialog is not None:
+                self.add_dialog.failed(EXPORT_BUSY)
+            return
+        if self.session_active:
+            self.stop("")
+        self.stop_sample()
+        self.sample_cancel = threading.Event()
+        self.set_loading(True, "Copying the voice…")
+        threading.Thread(target=self._make_voice, args=(request,), daemon=True).start()
+
+    def _make_voice(self, request: dict) -> None:
+        from kokorodoki.engines.base import CloningUnavailable
+
+        player = self.player
+        status = self.bridge.work_status.emit
+        try:
+            language = request["language"]
+            if language != player.language:
+                if not player.change_language(language, self.args.device, None, status):
+                    raise RuntimeError(f"{player.engine.name} doesn't read {language}")
+                self.reader.set_language(player.language)
+            engine = player.engine
+            if not engine.can_clone:
+                with player.infer_lock:
+                    engine.enable_cloning(status)
+                if engine.ungated_copy():
+                    self.bridge.ungated_found.emit(engine.model_name)
+            status("Copying the voice")
+            with player.infer_lock:
+                voice = engine.clone(
+                    request["path"],
+                    request["name"],
+                    language,
+                    consent=True,
+                    source=request["source"],
+                )
+            player.change_voice(voice.id, self.args.device)
+            audio = self.sample_audio(voice.id, language)
+        except CloningUnavailable as e:
+            self.bridge.voice_made.emit("", str(e), "access")
+            return
+        except Exception as e:
+            print(f"The voice was not made: {e}")
+            self.bridge.voice_made.emit("", str(e) or type(e).__name__, "")
+            return
+        self.bridge.voice_made.emit(voice.id, "", "")
+        self.play_sample(audio, voice.id)
+
+    def on_voice_made(self, voice: str, error: str, kind: str) -> None:
+        player = self.player
+        self.language = player.language
+        self.voice = player.voice
+        self.set_loading(False)
+        dialog = self.add_dialog
+        if error:
+            self.set_status("The voice was not made", "danger")
+            if dialog is not None:
+                if kind == "access":
+                    dialog.show_access(
+                        "Your Hugging Face token can't open kyutai/pocket-tts yet: "
+                        "accept the terms there with the same account, then check again."
+                        if hf_token_present()
+                        else "No Hugging Face token found yet."
+                    )
+                else:
+                    dialog.failed(f"The voice was not made: {short_error(error, 120)}")
+            return
+        self.remember()
+        if dialog is not None:
+            dialog.set_busy(False)
+            dialog.accept()
+        self.set_status(f"Voice {voice_name(voice)} made, playing a sample", "ok")
+        self.analysis = None
+        self.analyse()
+
+    def sample_audio(self, voice: str, language: str):
+        """A short sentence in a voice, as one array at the engine's rate"""
+        import numpy as np
+
+        player = self.player
+        with player.infer_lock:
+            chunks = [
+                chunk.audio
+                for chunk in player.engine.synthesize(sample_text(language), voice, 1.0)
+            ]
+        audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+        return audio, player.engine.sample_rate
+
+    def play_sample(self, sample, voice: str) -> None:
+        """Play a sample from the worker, unless a reading or engine change cut it"""
+        audio, rate = sample
+        if not len(audio) or self.sample_cancel.is_set():
+            return
+        self.sample_voice = voice
+        try:
+            if not self.sample_cancel.is_set():
+                play_clip(audio, rate)
+        finally:
+            self.sample_voice = None
+
+    def stop_sample(self) -> None:
+        """Stop a voice sample, playing or about to play"""
+        self.sample_cancel.set()
+        if self.sample_voice is not None:
+            stop_clip()
+
+    def sample_busy(self, voice: str) -> bool:
+        """Whether a sample of voice is being made or played"""
+        return voice in (self.sample_voice, self.previewing)
+
+    def preview_voice(self, voice: str) -> None:
+        """Play a short sample of one of the user's voices"""
+        if self.player is None or self.loading:
+            return
+        if self.session_active:
+            self.stop("")
+        self.stop_sample()
+        self.sample_cancel = threading.Event()
+        self.previewing = voice
+        self.set_status(f"Playing {voice_name(voice)}", "muted")
+        threading.Thread(target=self._preview_voice, args=(voice,), daemon=True).start()
+
+    def _preview_voice(self, voice: str) -> None:
+        try:
+            self.play_sample(self.sample_audio(voice, self.player.language), voice)
+        except Exception as e:
+            self.bridge.preview_done.emit(str(e) or type(e).__name__)
+            return
+        self.bridge.preview_done.emit("")
+
+    def on_preview_done(self, error: str) -> None:
+        self.previewing = None
+        if error:
+            self.set_status(f"Couldn't play the voice: {short_error(error)}", "danger")
+        elif self.state() == "idle" and not self.loading:
+            self.set_status("Ready", "muted")
+
+    def delete_voice(self, voice: str) -> None:
+        """Delete one of the user's voices, after asking"""
+        engine = self.player.engine if self.player is not None else None
+        if engine is None or self.loading or not hasattr(engine, "delete_user_voice"):
+            return
+        name = voice_name(voice)
+        if self.export_stop is not None:
+            self.show_warning(
+                f"{name} wasn't deleted",
+                "An audio export is running; try once it ends.",
+            )
+            return
+        if self.sample_busy(voice):
+            self.show_warning(
+                f"{name} wasn't deleted", "Its sample is playing; try once it ends."
+            )
+            return
+        language = get_language_map().get(self.language, self.language)
+        if not self.confirm(
+            f"Delete {name}?",
+            f"The {language} voice and the recording it was made from are removed "
+            "from this computer. This can't be undone.",
+            "Delete",
+        ):
+            return
+        if self.session_active and voice == self.voice:
+            self.stop("")
+        try:
+            deleted = engine.delete_user_voice(voice)
+        except OSError as e:
+            self.set_status(f"Couldn't delete {name}: {short_error(str(e))}", "danger")
+            return
+        if not deleted:
+            self.set_status(f"{name} was already gone", "muted")
+        else:
+            self.set_status(f"Deleted {name}", "muted")
+        if voice == self.voice:
+            fallback = engine.voices(self.language)[0].id
+            self.player.change_voice(fallback, self.args.device)
+            self.voice = self.player.voice
+            self.remember()
+        self.sheet_state(False)
+        self.refresh()
+
+    def check_ungated(self) -> None:
+        """From the worker: offer to delete Pocket's ungated copy once the cloning one is in"""
+        engine = self.player.engine if self.player is not None else None
+        try:
+            if (
+                engine is not None
+                and getattr(engine, "ungated_copy", None)
+                and (engine.ungated_copy())
+            ):
+                self.bridge.ungated_found.emit(engine.model_name)
+        except Exception as e:
+            print(f"Couldn't check the Pocket TTS cache: {e}")
+
+    def offer_ungated_delete(self, model: str) -> None:
+        """Ask once per language whether to delete the weights without cloning"""
+        key = f"pocket/ungated_offered/{model}"
+        if self.prefs.value(key, False, type=bool):
+            return
+        self.prefs.setValue(key, True)
+        if not self.confirm(
+            "Delete the copy without cloning?",
+            f"Pocket TTS now has the {model.title()} weights that copy voices, so the "
+            "219 MB copy without cloning isn't needed any more.",
+            "Delete it",
+        ):
+            return
+        try:
+            freed = self.player.engine.delete_ungated_copy()
+        except Exception as e:
+            self.set_status(f"Couldn't delete it: {short_error(str(e))}", "danger")
+            return
+        self.set_status(f"Deleted, {freed // 1_000_000} MB freed", "muted")
 
     # ----- Text and sentences -----
 
@@ -1028,7 +1679,7 @@ class MainWindow(QMainWindow):
             return
         self.text_revision += 1
         self.analysis = None
-        self.chunk_times = {}
+        self.times.reset()
         self.cancel_pending("Ready")
         self.update_empty_state()
         if self.session_active:
@@ -1081,6 +1732,7 @@ class MainWindow(QMainWindow):
                 span_starts(spans),
                 [len(sentence) for sentence in sentences],
                 text,
+                [len(spoken_text(sentence).split()) for sentence in sentences],
             )
         except Exception as e:
             print(f"Couldn't split the text into sentences: {e}")
@@ -1091,6 +1743,10 @@ class MainWindow(QMainWindow):
         if job != self.analysis_job or analysis.revision != self.text_revision:
             return
         self.analysis = analysis
+        if analysis.sentences != self.timed_sentences:
+            # Split another way: the times are numbered for other sentences
+            self.times.reset()
+            self.timed_sentences = analysis.sentences
         self.refresh()
         if self.pending_start is not None:
             position, index, paused, start_char = self.pending_start
@@ -1130,7 +1786,6 @@ class MainWindow(QMainWindow):
         state = self.state()
         if state == "playing":
             self.player.pause_playback()
-            self.rate_mark = None
             self.set_status("Paused. Space resumes, ← → move by sentence", "muted")
         elif state == "paused":
             self.editing_session = False
@@ -1168,6 +1823,8 @@ class MainWindow(QMainWindow):
         self.analyse()
 
     def _start(self, index: int, paused: bool, start_char: int | None = None) -> None:
+        # A voice sample never plays over the reading
+        self.stop_sample()
         sentences = self.analysis.sentences if self.analysis else []
         if not sentences:
             self.set_status("There is nothing to read in this text", "muted")
@@ -1192,6 +1849,7 @@ class MainWindow(QMainWindow):
         self.editing_session = False
         self.offset = index
         self.start_char = start_char
+        self.offset_times = {}
         self.part_words = {}
         self.playing_chunk = None
         self.clear_word()
@@ -1219,7 +1877,6 @@ class MainWindow(QMainWindow):
             self.player.stop_playback(False)
         self.token += 1
         self.session_stop = threading.Event()
-        self.rate_mark = None
 
     def _speak(
         self,
@@ -1265,17 +1922,30 @@ class MainWindow(QMainWindow):
         if token != self.token:
             return
         index += self.offset
-        if index != self.current:
-            self.time_sentence(index)
         self.show_sentence(index)
+        last = self.playing_chunk
+        if last is not None and last[0] < index and not self.from_word(last[0]):
+            self.learn_rate(last[0])
+            self.times.finish(last[0])
         if info is not None:
-            # A sentence read from a clicked word isn't timed whole
-            if index != self.offset or self.start_char is None:
-                self.chunk_times.setdefault(index, {})[info.part] = (
-                    info.duration * info.speed
+            seconds = info.duration * info.speed
+            if self.from_word(index):
+                # A sentence read from a clicked word isn't timed whole
+                self.offset_times[info.part] = seconds
+            else:
+                analysis = self.analysis
+                words = analysis.words if analysis is not None else []
+                self.times.add(
+                    index,
+                    info.part,
+                    seconds,
+                    (token, info.generation),
+                    info.first_word + info.word_count,
+                    words[index] if 0 <= index < len(words) else 0,
                 )
             self.set_chunk(index, info)
         self.playing_chunk = (index, info) if info is not None else None
+        self.check_device()
         self.refresh()
 
     def set_chunk(self, index: int, info) -> None:
@@ -1321,20 +1991,19 @@ class MainWindow(QMainWindow):
         self.word_timer.stop()
         self.pane.set_word(None)
 
-    def time_sentence(self, index: int) -> None:
-        """Learn the speaking rate from how long the last sentence played"""
-        now = time.monotonic()
-        mark = self.rate_mark
-        self.rate_mark = None
-        if self.state() != "playing":
+    def learn_rate(self, index: int) -> None:
+        """Learn the speaking rate from the chunks of a sentence heard"""
+        analysis = self.analysis
+        if analysis is None or not 0 <= index < len(analysis.lengths):
             return
-        if mark is not None and index == mark[0] + 1 and self.analysis is not None:
-            first, started, speed = mark
-            if self.rate_settle > 0:
-                self.rate_settle -= 1
-            elif first < len(self.analysis.lengths):
-                self.rate.add(self.analysis.lengths[first], now - started, speed)
-        self.rate_mark = (index, now, self.speed)
+        seconds = self.times.heard(index)
+        if seconds is not None:
+            self.rate.add(analysis.lengths[index], seconds, 1.0)
+
+    def reset_rate(self) -> None:
+        """Learn the pace again, for another engine, voice or language"""
+        self.rate = SpeakingRate()
+        self.map_key = None
 
     def show_sentence(self, index: int) -> None:
         """Highlight a sentence and keep it in view"""
@@ -1354,10 +2023,14 @@ class MainWindow(QMainWindow):
         self.session_active = False
         self.editing_session = False
         last = self.current
+        if not error and last is not None and not self.from_word(last):
+            self.learn_rate(last)
+            self.times.finish(last)
         self.current = None
         self.playing_chunk = None
         self.clear_word()
         self.pane.set_highlight(None, 0)
+        self.check_device()
         if error:
             print(f"Playback error: {error}")
             title, hint = error_banner(error)
@@ -1379,6 +2052,7 @@ class MainWindow(QMainWindow):
     def stop(self, status: str = "Stopped") -> None:
         # A start waiting for the split is dropped too, also when idle
         self.cancel_pending(status)
+        self.language_resume = None
         if not self.session_active:
             return
         self.end_session()
@@ -1393,12 +2067,10 @@ class MainWindow(QMainWindow):
 
     def back_sentence(self) -> None:
         if self.session_active:
-            self.rate_mark = None
             self.player.back_sentence()
 
     def next_sentence(self) -> None:
         if self.session_active:
-            self.rate_mark = None
             self.player.skip_sentence()
 
     def jump_to(
@@ -1433,9 +2105,6 @@ class MainWindow(QMainWindow):
             self.speed_slider.setValue(round(self.speed * 10))
         self.speed_value.setText(format_speed(self.speed))
         if self.player is not None and self.player.change_speed(self.speed):
-            # Chunks made at the old speed play first; they aren't timed
-            self.rate_mark = None
-            self.rate_settle = SPEED_SETTLE_SENTENCES
             if self.session_active:
                 # Made again once the slider rests, not on every step
                 self.speed_timer.start()
@@ -1460,7 +2129,6 @@ class MainWindow(QMainWindow):
         """E: unlock the text; reading pauses first"""
         if self.state() == "playing":
             self.player.pause_playback()
-            self.rate_mark = None
         if self.session_active:
             self.editing_session = True
         self.update_pane_mode()
@@ -1485,7 +2153,7 @@ class MainWindow(QMainWindow):
     def open_sheet(self) -> None:
         if self.stack.currentIndex() != 0:
             self.close_settings()
-        self.sheet.set_state(self.language, self.voice, self.device_label, self.loading)
+        self.sheet_state(self.loading)
         self.place_sheet()
         self.scrim.show()
         self.sheet.show()
@@ -1514,18 +2182,78 @@ class MainWindow(QMainWindow):
         if self.sheet.isVisible():
             self.place_sheet()
 
+    def engine_info(self):
+        """The registry row of the engine in use (or started with), None if unknown"""
+        from kokorodoki.engines import ENGINES as ENGINE_TABLE
+
+        player = getattr(self, "player", None)
+        engine_id = getattr(self, "engine_id", None)
+        if player is not None:
+            engine_id = getattr(player.engine, "id", engine_id)
+        return ENGINE_TABLE.get(engine_id or DEFAULT_ENGINE)
+
+    def engine_name(self) -> str:
+        info = self.engine_info()
+        if info is not None:
+            return info.name
+        if self.no_engine():
+            return NoEngine.name
+        return "Kokoro"
+
+    def no_engine(self) -> bool:
+        """Whether the player was left without an engine (both loads failed)"""
+        player = getattr(self, "player", None)
+        return isinstance(getattr(player, "engine", None), NoEngine)
+
+    def sheet_state(self, loading: bool) -> None:
+        """Show the current engine's languages and voices in the voice sheet"""
+        from kokorodoki.engines import ENGINES as ENGINE_TABLE
+        from kokorodoki.engines import engine_voices, is_installed
+
+        info = self.engine_info()
+        if info is None:
+            self.sheet.set_state(self.language, self.voice, self.device_label, loading)
+            return
+        if self.installed is None:
+            # Looked up once: installing an extra needs a restart anyway
+            self.installed = {
+                engine_id: is_installed(engine_id) for engine_id in ENGINE_TABLE
+            }
+        self.sheet.set_state(
+            self.language,
+            self.voice,
+            self.device_label,
+            loading,
+            info.id,
+            engine_voices(info.id),
+            list(info.languages),
+            self.installed,
+            {
+                engine_id: self.engine_downloaded(engine_id)
+                for engine_id in ENGINE_TABLE
+            },
+            self.pending_engine,
+            self.load_status if self.pending_engine else "",
+        )
+
     def change_voice(self, voice: str) -> None:
         if self.player is None or self.loading:
             return
-        if not voice.startswith(self.language):
+        language = self.player.engine.voice_language(voice)
+        if language is None:
+            self.set_status(f"{self.engine_name()} has no voice {voice}", "danger")
+            return
+        if language != self.language:
             # Another language's voice: its language loads in a thread first
-            self.change_language(voice[0], voice)
+            self.change_language(language, voice)
             return
         if self.player.change_voice(voice, self.args.device):
             self.voice = self.player.voice
+            self.reset_rate()
             self.regenerate()
             self.set_status(f"Voice set to {voice_name(voice)}", "muted")
-            self.sheet.set_state(self.language, self.voice, self.device_label, False)
+            self.remember()
+            self.sheet_state(False)
             self.refresh()
 
     def regenerate(self) -> None:
@@ -1540,6 +2268,19 @@ class MainWindow(QMainWindow):
         if self.player is None or self.loading or code == self.language:
             return
         name = get_language_map()[code]
+        resume = None
+        stops = getattr(self.player, "language_stops_reading", None)
+        swaps = stops is not None and stops(code)
+        if swaps and self.exporting():
+            # The model swap would cut the export, and the reading with it
+            self.show_warning(f"{name} wasn't loaded", LANGUAGE_BUSY)
+            self.sheet_state(False)
+            return
+        if self.session_active and swaps:
+            # The model swap ends the reading: stopped here, read on once loaded
+            resume = (self.current or 0, self.player.paused)
+            self.stop("")
+        self.language_resume = resume
         self.set_loading(True, f"Loading {name}…")
         threading.Thread(
             target=self._load_language, args=(code, voice), daemon=True
@@ -1547,7 +2288,10 @@ class MainWindow(QMainWindow):
 
     def _load_language(self, code: str, voice: str | None = None) -> None:
         try:
-            self.player.change_language(code, self.args.device, voice)
+            if not self.player.change_language(code, self.args.device, voice):
+                name = get_language_map().get(code, code)
+                raise RuntimeError(f"{self.player.engine.name} doesn't read {name}")
+            # Only once the player reads it, so OCR and speech never differ
             self.reader.set_language(code)
         except Exception as e:
             self.bridge.language_loaded.emit(code, str(e) or type(e).__name__)
@@ -1556,6 +2300,7 @@ class MainWindow(QMainWindow):
 
     def on_language_loaded(self, code: str, error: str) -> None:
         name = get_language_map()[code]
+        resume, self.language_resume = self.language_resume, None
         if error:
             print(f"Couldn't load {name}: {error}")
             self.set_loading(False)
@@ -1567,15 +2312,21 @@ class MainWindow(QMainWindow):
                 "Retry",
             )
             self.set_status(f"Couldn't load {name}", "danger")
-            self.sheet.set_state(self.language, self.voice, self.device_label, False)
+            self.sheet_state(False)
             return
         self.language = self.player.language
         self.voice = self.player.voice
+        self.reset_rate()
         # A "Couldn't load" banner from an earlier try is out of date now
         self.hide_error()
         self.set_loading(False, f"Language set to {name}")
+        self.remember()
         # Read on in the new language and voice from the next sentence
         self.regenerate()
+        if resume is not None and not self.session_active:
+            # From the sentence the swap cut, split again for the new language
+            self.start_from(*resume)
+            return
         # Sentences split differently in another language
         if not self.session_active:
             self.analysis = None
@@ -1864,7 +2615,11 @@ class MainWindow(QMainWindow):
         cuda = getattr(getattr(torch, "version", None), "cuda", None)
         if self.device_label == "GPU" and cuda:
             running += f", CUDA {cuda}"
-        engine = "Kokoro 82M"
+        engine = {
+            "kokoro": "Kokoro 82M",
+            "paradee": "Paradee 8M",
+            "pocket": "Pocket TTS",
+        }.get(getattr(self.engine_info(), "id", ""), self.engine_name())
         if self.device_label:
             engine += f" on {self.device_label}"
         return {
@@ -1882,6 +2637,13 @@ class MainWindow(QMainWindow):
         badge.setProperty("tone", "ok" if self.device_label == "GPU" else "")
         badge.style().unpolish(badge)
         badge.style().polish(badge)
+        info = self.engine_info()
+        if info is not None and info.id != DEFAULT_ENGINE:
+            self.settings.device_hint.setText(f"{info.name} always runs on the CPU")
+        else:
+            self.settings.device_hint.setText(
+                "Start with --device cpu or --device cuda to change it"
+            )
         torch = sys.modules.get("torch")
         if self.device_label == "GPU" and torch is not None:
             try:
@@ -1903,7 +2665,12 @@ class MainWindow(QMainWindow):
             from huggingface_hub.constants import HF_HUB_CACHE
         except ImportError:
             HF_HUB_CACHE = os.path.expanduser("~/.cache/huggingface/hub")
-        folder = Path(HF_HUB_CACHE) / "models--hexgrad--Kokoro-82M"
+        info = self.engine_info()
+        repos = ENGINE_REPOS.get(info.id if info is not None else DEFAULT_ENGINE, ())
+        folders = [
+            Path(HF_HUB_CACHE) / ("models--" + r.replace("/", "--")) for r in repos
+        ]
+        folder = next((f for f in folders if f.is_dir()), Path(HF_HUB_CACHE))
         if not folder.is_dir():
             folder = Path(HF_HUB_CACHE)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))

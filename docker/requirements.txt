@@ -16,6 +16,18 @@ pyopenjtalk==0.4.1
 pypinyin==0.55.0
 unidic-lite==1.0.8
 torch==2.10.0
+onnxruntime==1.32.0
+protobuf==7.37.1
+flatbuffers==26.12.11
+paradee @ git+https://github.com/sahilmahendrakar/paradee@2de547e45da92840a636c499eb0782e988be1e47
+pocket-tts==4.0.1
+einops==0.8.2
+sentencepiece==0.2.3
+fastapi==0.168.4
+starlette==1.11.2
+uvicorn==0.58.0
+python-multipart==0.0.37
+opentelemetry-api==1.46.2
 torchvision==0.25.0
 pyreadline3; sys_platform == 'win32'
 pyperclip; sys_platform == 'win32'

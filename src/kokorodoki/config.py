@@ -1,4 +1,5 @@
 import os
+import platform
 from pathlib import Path
 
 from rich.console import Console
@@ -9,6 +10,7 @@ MAX_SPEED = 2.0
 DEFAULT_SPEED = 1.2
 DEFAULT_LANGUAGE = "a"
 DEFAULT_VOICE = "af_heart"
+DEFAULT_ENGINE = "kokoro"
 REPO_ID = "hexgrad/Kokoro-82M"
 HISTORY_FILE = ".kokorodoki_history"
 HISTORY_LIMIT = 1024
@@ -16,8 +18,10 @@ PROMPT = "> "
 TIMEOUT = 5
 
 COMMANDS = [
+    "!engine",
     "!lang",
     "!voice",
+    "!clone",
     "!speed",
     "!stop",
     "!pause",
@@ -25,6 +29,7 @@ COMMANDS = [
     "!next",
     "!back",
     "!status",
+    "!list_engines",
     "!list_langs",
     "!list_voices",
     "!list_all_voices",
@@ -61,6 +66,13 @@ MIN_WINDOW_SIZE = (640, 480)
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif")
 
 console = Console()
+
+
+def user_data_dir() -> str:
+    """The user data folder: $XDG_DATA_HOME (~/.local/share) on Linux, %LOCALAPPDATA% on Windows"""
+    if platform.system() == "Windows":
+        return os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+    return os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
 
 
 def get_version() -> str:

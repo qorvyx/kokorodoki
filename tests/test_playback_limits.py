@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+import kokorodoki.engines.kokoro as kokoro_mod
 import kokorodoki.player as player_mod
+from kokorodoki.engines.kokoro import KokoroEngine
 from kokorodoki.player import (
     MAX_QUEUED_CHUNKS,
     TimedWriter,
@@ -65,15 +67,13 @@ class FakePipeline:
 
 
 def make_player(pipeline=None):
-    player = TTSPlayer(pipeline, "a", "af_heart", 1.0, False)
+    player = TTSPlayer(KokoroEngine(pipeline=pipeline), "a", "af_heart", 1.0, False)
     player.audio_player = FakeAudioPlayer()
     return player
 
 
 def no_trim(monkeypatch):
-    monkeypatch.setattr(
-        player_mod.librosa.effects, "trim", lambda audio, **kw: (audio, [0, len(audio)])
-    )
+    monkeypatch.setattr(player_mod, "trim_bounds", lambda audio, *a: (0, len(audio)))
 
 
 def no_nltk(monkeypatch):
@@ -122,7 +122,7 @@ def test_generation_waits_for_playback(monkeypatch):
     # Only a few chunks ahead are generated while nothing is played
     assert thread.is_alive()
     assert player.audio_queue.qsize() == MAX_QUEUED_CHUNKS
-    assert len(player.pipeline.calls) <= MAX_QUEUED_CHUNKS + 1
+    assert len(player.engine.pipeline.calls) <= MAX_QUEUED_CHUNKS + 1
     player.stop_playback(False)
     thread.join(1)
     assert not thread.is_alive()
@@ -204,12 +204,12 @@ def test_language_change_keeps_the_running_text_pipeline(monkeypatch):
     def change(sentence, **kwargs):
         if not old_pipeline.calls:
             with player.lock:
-                player.pipeline = new_pipeline
+                player.engine = KokoroEngine(pipeline=new_pipeline)
                 player.language = "b"
                 player.voice = "bf_emma"
         return FakePipeline.__call__(old_pipeline, sentence, **kwargs)
 
-    player.pipeline = change
+    player.engine.pipeline = change
     player.generate_audio(["One.", "Two.", "Three."])
     assert new_pipeline.calls == []
     assert [kwargs["voice"] for _, kwargs in old_pipeline.calls] == ["af_heart"] * 3
@@ -225,7 +225,7 @@ def test_voice_change_applies_to_the_next_sentence(monkeypatch):
         player.change_voice("af_bella", None)
         return result
 
-    player.pipeline = change
+    player.engine.pipeline = change
     player.generate_audio(["One.", "Two."])
     assert [kwargs["voice"] for _, kwargs in pipeline.calls] == [
         "af_heart",
@@ -246,11 +246,11 @@ def test_voice_of_another_language_switches_the_language(monkeypatch):
     def fake_pipeline(**kwargs):
         return types.SimpleNamespace(model=kwargs["model"], lang=kwargs["lang_code"])
 
-    monkeypatch.setattr(player_mod, "KPipeline", fake_pipeline)
+    monkeypatch.setattr(kokoro_mod, "KPipeline", fake_pipeline)
     player = make_player(types.SimpleNamespace(model=object()))
     assert player.change_voice("bf_emma", None)
     assert player.language == "b"
-    assert player.pipeline.lang == "b"
+    assert player.engine.pipeline.lang == "b"
     assert player.voice == "bf_emma"
 
 
@@ -258,7 +258,7 @@ def test_failed_language_switch_keeps_the_voice(monkeypatch):
     def broken_pipeline(**kwargs):
         raise RuntimeError("missing japanese extra")
 
-    monkeypatch.setattr(player_mod, "KPipeline", broken_pipeline)
+    monkeypatch.setattr(kokoro_mod, "KPipeline", broken_pipeline)
     player = make_player(types.SimpleNamespace(model=object()))
     try:
         player.change_voice("jf_alpha", None)
@@ -724,3 +724,63 @@ def test_a_language_change_during_back_plays_each_chunk_once(monkeypatch):
         (3, "ff_siwis"),
         (4, "ff_siwis"),
     ]
+
+
+def test_a_piece_without_words_goes_on_at_its_first_word():
+    from kokorodoki.player import Session
+    from kokorodoki.text import ChunkInfo
+
+    session = Session(["a b c d."], threading.Event(), queue.Queue(), {})
+    session.playing = 0
+    session.playing_info = ChunkInfo(2, [], 0.5, 1.0, first_word=3, word_count=0)
+    assert TTSPlayer._after_playing(session) == (0, (3, 3))
+    # The first piece said no word yet: the sentence is read again
+    session.playing_info = ChunkInfo(0, [], 0.5, 1.0)
+    assert TTSPlayer._after_playing(session) == (0, None)
+
+
+def test_a_change_during_a_one_word_sentences_first_piece_reads_it_again(monkeypatch):
+    no_trim(monkeypatch)
+    pipeline = FakePipeline()
+    player = make_player(pipeline)
+    session = player.session = make_session(["Hello.", "Two."])
+    # Pocket's first piece of "Hello." is a breath with no word
+    info = player_mod.ChunkInfo(0, [], 0.56, 1.0, voice="af_heart")
+    assert player._take(session, (0, np.ones(1), info))
+    assert player.regenerate()
+    assert player.wait_until_idle(5)
+    assert [sentence for sentence, _ in pipeline.calls] == ["Hello.", "Two."]
+
+
+def test_going_back_to_a_stale_wordless_piece_reads_its_sentence_whole(monkeypatch):
+    no_trim(monkeypatch)
+    player = make_player(FakePipeline())
+    session = player.session = make_session(["Hello."])
+    calls = []
+    monkeypatch.setattr(
+        player,
+        "generate_audio",
+        lambda text, stop, q, result, first, generation, resume: calls.append(
+            (first, resume)
+        ),
+    )
+    assert player._restart(session, 0, (1, 0))
+    assert player.wait_until_idle(5)
+    assert calls == [(0, None)]
+
+
+def test_an_engine_that_locks_itself_is_read_without_infer_lock():
+    player = TTSPlayer.__new__(TTSPlayer)
+    player.infer_lock = threading.Lock()
+    engine = types.SimpleNamespace(locks_itself=True)
+    seen = []
+
+    def generator():
+        for number in range(2):
+            seen.append(player.infer_lock.locked())
+            yield number
+
+    # An export waiting under infer_lock doesn't keep the reading from its audio
+    assert list(player._chunks(generator(), engine)) == [0, 1]
+    assert list(player._chunks(generator())) == [0, 1]
+    assert seen == [False, False, True, True]

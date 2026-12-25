@@ -27,6 +27,26 @@ def preroll_frames(preroll: float, elapsed: float, samplerate: int) -> int:
     return max(0, round((preroll - elapsed) * samplerate))
 
 
+def trim_bounds(
+    audio: np.ndarray, top_db: float = 60, frame: int = 2048, hop: int = 512
+) -> tuple[int, int]:
+    """Start and end samples without the leading and trailing silence, as librosa.effects.trim"""
+    x = np.asarray(audio, dtype=np.float64).reshape(-1)
+    n = len(x)
+    if n == 0:
+        return 0, 0
+    # Frame power centred on each hop, the signal zero-padded by half a frame
+    power = np.concatenate(([0.0], np.cumsum(x * x)))
+    centres = np.arange(1 + n // hop) * hop
+    low = np.clip(centres - frame // 2, 0, n)
+    high = np.clip(centres + frame // 2, 0, n)
+    mse = np.maximum((power[high] - power[low]) / frame, 1e-10)
+    loud = np.flatnonzero(10 * np.log10(mse / mse.max()) > -top_db)
+    if loud.size == 0:
+        return 0, 0
+    return int(loud[0] * hop), min(n, int((loud[-1] + 1) * hop))
+
+
 NO_OUTPUT_DEVICE = "No audio output device found"
 
 # PortAudio can abort or segfault while initializing when ALSA is broken (for
@@ -116,6 +136,8 @@ class AudioPlayer:
         self.stream_lock = threading.Lock()
         self.current_audio = None
         self.stream = None
+        # Set when the stream stopped, by itself or by a close
+        self._stream_ended = False
         self._sessions = 0
         self._idle_timer = None
         self._idle_token = 0
@@ -138,8 +160,10 @@ class AudioPlayer:
     def _open_stream(self) -> None:
         """Initialize PortAudio and start the stream if needed (stream_lock held)."""
         global _device_checked
-        if self.stream is not None:
+        if self.stream is not None and not self._stream_ended:
             return
+        # A stream that stopped by itself (device lost) is opened again
+        self._close_stream()
         try:
             import sounddevice as sd
         except ImportError:
@@ -172,6 +196,7 @@ class AudioPlayer:
                 _portaudio_terminate(sd)
             raise
         self.stream = stream
+        self._stream_ended = False
         self._opened_at = time.monotonic()
         _device_checked = True
 
@@ -260,8 +285,12 @@ class AudioPlayer:
             self.current_frame += chunksize
 
     def _finished_callback(self):
-        """Called when stream is stopped"""
-        self.event.set()
+        """Called when the stream stops; a clip cut off by it is over, so waits end"""
+        with self.lock:
+            self.current_audio = None
+            self.current_frame = 0
+            self._stream_ended = True
+            self.event.set()
 
     def open(self) -> None:
         """Open the device early, so the sink wakes up while audio is generated"""
@@ -313,6 +342,10 @@ class AudioPlayer:
             self.current_frame = 0
             self.current_audio = None
             self.event.set()
+
+    def wait(self, timeout: float) -> bool:
+        """Wait until the clip ends or is stopped, at most timeout seconds"""
+        return self.event.wait(timeout)
 
     def position(self) -> float | None:
         """Seconds of the current clip played so far, None between clips"""

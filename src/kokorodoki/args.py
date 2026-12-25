@@ -3,6 +3,7 @@ import sys
 from dataclasses import dataclass
 
 from kokorodoki.config import (
+    DEFAULT_ENGINE,
     DEFAULT_LANGUAGE,
     DEFAULT_MAX_MEMORY,
     DEFAULT_SPEED,
@@ -14,13 +15,21 @@ from kokorodoki.config import (
     get_version,
 )
 from kokorodoki.console import (
+    display_engines,
     display_languages,
     display_themes,
     display_voices,
     save_history,
 )
+from kokorodoki.engines import (
+    ENGINES,
+    default_voice,
+    engine_ids,
+    parse_voice,
+    voice_language,
+)
 from kokorodoki.gui.core import parse_theme
-from kokorodoki.languages import get_default_voice, get_language_map, get_voices
+from kokorodoki.languages import get_language_map
 
 
 @dataclass
@@ -42,6 +51,9 @@ class Args:
     verbose: bool
     ctrl_c_off: bool
     is_srt_file: bool
+    engine: str = DEFAULT_ENGINE
+    # Which of engine, language and voice were given on the command line
+    chosen: frozenset[str] = frozenset()
 
 
 def parse_args() -> Args:
@@ -67,6 +79,12 @@ def parse_args() -> Args:
         help="List available voices. Optionally provide a language to filter by.",
     )
     parser.add_argument(
+        "--list-engines",
+        "--list_engines",
+        action="store_true",
+        help="List the TTS engines and whether they are installed",
+    )
+    parser.add_argument(
         "--themes",
         action="store_true",
         help="Show the available gui themes",
@@ -78,10 +96,17 @@ def parse_args() -> Args:
     )
 
     parser.add_argument(
+        "--engine",
+        type=str,
+        default=None,
+        choices=engine_ids(),
+        help=f"TTS engine (default: {DEFAULT_ENGINE}; use --list-engines to list them)",
+    )
+    parser.add_argument(
         "--language",
         "-l",
         type=str,
-        default=DEFAULT_LANGUAGE,
+        default=None,
         help=f"Initial language code (default: '{DEFAULT_LANGUAGE}' for American English)",
     )
     parser.add_argument(
@@ -89,7 +114,10 @@ def parse_args() -> Args:
         "-v",
         type=str,
         default=None,
-        help=f"Initial voice (default: '{DEFAULT_VOICE}', or the first voice of --language)",
+        help=(
+            f"Initial voice, or engine:voice (default: '{DEFAULT_VOICE}', or the "
+            "first voice of --language)"
+        ),
     )
     parser.add_argument(
         "--speed",
@@ -207,8 +235,12 @@ def parse_args() -> Args:
         display_languages()
         sys.exit(0)
 
+    if args.list_engines:
+        display_engines()
+        sys.exit(0)
+
     if args.list_voices is not False:
-        display_voices(args.list_voices)
+        display_voices(args.list_voices, args.engine or DEFAULT_ENGINE)
         sys.exit(0)
 
     if args.themes:
@@ -241,26 +273,56 @@ def parse_args() -> Args:
 
     # Validate inputs
     languages = get_language_map()
-    voices = get_voices()
+    chosen = frozenset(
+        name
+        for name, value in (
+            ("engine", args.engine),
+            ("language", args.language),
+            ("voice", args.voice),
+        )
+        if value is not None
+    )
+    if args.language is None:
+        args.language = DEFAULT_LANGUAGE
 
     if args.language not in languages:
         console.print(f"[bold red]Error:[/] Invalid language '{args.language}'")
         display_languages()
         sys.exit(1)
 
+    engine = args.engine or DEFAULT_ENGINE
+    if args.voice is not None:
+        voice_engine, args.voice = parse_voice(args.voice, engine)
+        if args.engine is not None and voice_engine != args.engine:
+            console.print(
+                f"[bold red]Error:[/] Voice '{voice_engine}:{args.voice}' is not a "
+                f"{ENGINES[args.engine].name} voice"
+            )
+            sys.exit(1)
+        engine = voice_engine
+    info = ENGINES[engine]
+
+    if args.language not in info.languages:
+        console.print(
+            f"[bold red]Error:[/] {info.name} doesn't read {languages[args.language]}"
+        )
+        display_engines()
+        sys.exit(1)
+
     # Without --voice, use a voice made for the chosen language
     if args.voice is None:
-        args.voice = get_default_voice(args.language, DEFAULT_VOICE)
+        args.voice = default_voice(engine, args.language)
 
-    if args.voice not in voices:
-        console.print(f"[bold red]Error:[/] Invalid voice '{args.voice}'")
-        display_voices()
+    voice_lang = voice_language(engine, args.voice, args.language)
+    if voice_lang is None:
+        console.print(f"[bold red]Error:[/] Invalid {info.name} voice '{args.voice}'")
+        display_voices(engine_id=engine)
         sys.exit(1)
-    if not args.all and not args.voice.startswith(args.language):
+    if not args.all and voice_lang != args.language:
         console.print(
-            f"[bold red]Error:[/] Voice '{args.voice}' is not made for language '{get_language_map()[args.language]}'"
+            f"[bold red]Error:[/] Voice '{args.voice}' is not made for language '{languages[args.language]}'"
         )
-        display_voices()
+        display_voices(engine_id=engine)
         sys.exit(1)
 
     if not MIN_SPEED <= args.speed <= MAX_SPEED:
@@ -360,6 +422,8 @@ def parse_args() -> Args:
         args.verbose,
         args.ctrl_c_off,
         is_srt_file,
+        engine,
+        chosen,
     )
 
 

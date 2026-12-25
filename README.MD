@@ -235,6 +235,24 @@ Settings (`Ctrl+,`) hold the theme, text size, **Fade text already read**, **Fol
 voice** and the time bar style (continuous, or one segment per sentence). They are
 remembered between sessions.
 
+The voice chip (`V`) opens the voice sheet: pick an engine, a language and a voice.
+Engines whose extra isn't installed are greyed out (the tooltip gives the install
+command), and an engine not downloaded yet says how much its first use downloads.
+Switching engines stops the reading and loads the new one in the background; it waits
+while an audio export runs. The app remembers the engine and, per engine, the last
+language and voice; `--engine` on the command line wins. The speed slider works for every
+engine; Pocket TTS is time-stretched, which can sound a little less natural above 1.5x.
+
+With Pocket TTS the sheet also lists **Your voices** (play a sample, delete) and an
+**Add a voice** button: tick the consent box, choose a WAV, FLAC, OGG or MP3 file or
+record 10-30 s with the microphone while reading the text shown, give it a name and a
+language, then **Make voice**; a short sample plays when it's ready. Copying a voice
+needs Kyutai's gated weights: if no Hugging Face token is found, the dialog shows the
+steps (accept the terms, `uvx --from huggingface_hub hf auth login`, **Check again**). The app never stores the
+token. The first time Pocket TTS is picked it asks whether you want to copy voices, so
+its 219 MB per language is only downloaded once; if both copies end up on disk it offers
+to delete the one without cloning.
+
 | Action | Keys |
 | --- | --- |
 | Play / pause | `Space` |
@@ -354,6 +372,48 @@ environment variable exists:
 
 Run `kokorodoki --list-voices` for the names.
 
+## Engines
+
+Kokoro is the default engine. Others are optional extras; `kokorodoki --list-engines`
+shows which are installed. The Install column is for a source checkout; installed as a
+uv tool, add the extra to the install URL instead, for example
+`uv tool install -p python3.12 "kokorodoki[pocket] @ https://github.com/qorvyx/kokorodoki/archive/refs/heads/master.zip"`
+(`kokorodoki[paradee,pocket]` for both).
+
+| Engine | Install | Languages | Notes |
+| --- | --- | --- | --- |
+| `kokoro` | included | all above | GPU or CPU |
+| `paradee` | `uv sync --inexact --extra paradee` | `a` `b` `e` `f` `h`, 8 voices | [Paradee-8M](https://huggingface.co/sahilmahendrakar/Paradee-8M-v1.3), distilled from Kokoro; CPU only, about 40x real time, 8.5 MB model |
+| `pocket` | `uv sync --inexact --extra pocket` | `a` `b` `e` `f` `i` `p` `de` `nl`, 25 voices | [Pocket TTS](https://huggingface.co/kyutai/pocket-tts) (Kyutai); GPU or CPU (about 0.6 GB VRAM), copies a voice, 219 MB per language |
+
+Pick one with `--engine paradee`, or name a voice with its engine: `--voice
+paradee:ff_siwis`. In the console or daemon, `!engine paradee` switches; `!engine pocket f estelle` loads it
+straight in a language and voice (`doki --engine pocket -l f` sends that, so no other
+language is loaded first). Only one engine is in memory at a time. `kokorodoki --setup --engine
+pocket -l f` downloads an engine's files ahead of time.
+
+### Pocket TTS
+
+- Every Pocket voice reads every Pocket language (German `de` and Dutch `nl` are Pocket
+  only). Pocket has no speed control of its own: other speeds are time-stretched, which
+  keeps the pitch but can sound a little less natural above 1.5x. Words are highlighted
+  by an estimate, not exact times.
+- The voices `cosette` and `jean` are left out: their recordings are licensed for
+  non-commercial use only.
+- **Copying a voice** (Add a voice in the GUI, `!clone <file> <name>` in the console) needs Kyutai's gated
+  weights: open [huggingface.co/kyutai/pocket-tts](https://huggingface.co/kyutai/pocket-tts),
+  accept the terms, then run `hf auth login` (or set `HF_TOKEN`) before Pocket loads.
+  `hf` comes with huggingface_hub: run it as `uvx --from huggingface_hub hf auth login`,
+  or `.venv/bin/hf auth login` in a source checkout.
+  Without a token kokorodoki uses the ungated weights, which read the built-in voices only.
+  Use 10-30 s of one person speaking, without music; only the first 30 s are used. The
+  terms forbid copying a voice without the speaker's explicit consent and passing the
+  result off as a real recording; `!clone` asks you to confirm.
+- Copied voices are saved per Pocket model (one per language, e.g. `english`, which
+  American and British English share) in `~/.local/share/kokorodoki/voices/pocket/<model>/`
+  (`%LOCALAPPDATA%\kokorodoki\voices\pocket\<model>\` on Windows): the voice state, the
+  reference clip and its details. Use one with `!voice user:<name>`.
+
 ## Troubleshooting
 
 - **First start is slow:** the model and nltk data download once. Run
@@ -400,6 +460,15 @@ kokorodoki is licensed under the [GNU General Public License v3.0 or later](LICE
 
 - Speech by [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (hexgrad), through the
   [`kokoro`](https://pypi.org/project/kokoro/) package.
+- Optional engine [Paradee-8M](https://github.com/sahilmahendrakar/paradee) (Sahil
+  Mahendrakar), code and weights under the Apache License 2.0.
+- Optional engine [Pocket TTS](https://github.com/kyutai-labs/pocket-tts) (Kyutai): code
+  under the MIT License, weights under [CC BY 4.0](https://huggingface.co/kyutai/pocket-tts)
+  ([arXiv:2509.06926](https://arxiv.org/abs/2509.06926)). Its voices come from recordings
+  under CC0 or CC BY 4.0 (VCTK, Alba MacKenna and others, see
+  [kyutai/tts-voices](https://huggingface.co/kyutai/tts-voices)). The gated cloning
+  weights forbid voice cloning without explicit and lawful consent and presenting
+  generated speech as genuine recordings of real people.
 - OCR by [EasyOCR](https://github.com/JaidedAI/EasyOCR); sentence splitting by
   [NLTK](https://www.nltk.org/); GUI with [Qt for Python](https://doc.qt.io/qtforpython-6/).
 - Bundled fonts [Literata](https://github.com/googlefonts/literata) and

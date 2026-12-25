@@ -27,8 +27,15 @@ ICONS = {
     "book": '<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5z"/><path d="M13 4h5.5A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5H13z"/>',
     "keyboard": '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/>',
     "radio": '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/>',
+    "radio-off": '<circle cx="12" cy="12" r="8.5"/>',
     "save": '<path d="M12 4v11M7 10.5l5 5 5-5"/><path d="M5 19.5h14"/>',
     "info": '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>',
+    "plus": '<path d="M12 5v14M5 12h14"/>',
+    "mic": '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/>',
+    "trash": '<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/><path d="M10.5 11v5M13.5 11v5"/>',
+    "shield": '<path d="M12 3.5l7 2.7v5.3c0 4.3-3 7.6-7 9-4-1.4-7-4.7-7-9V6.2z"/>',
+    "wave": '<path d="M4 12h1.5M8 8v8M11.5 5v14M15 9v6M18.5 11v2M20 12h.5"/>',
+    "key": '<circle cx="8" cy="15" r="3.5"/><path d="M10.5 12.5L19 4M15.5 7.5l2.5 2.5M13.5 9.5l1.5 1.5"/>',
 }
 FILLED = {"play", "pause"}
 

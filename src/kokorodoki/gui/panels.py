@@ -11,10 +11,13 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from kokorodoki.config import DEFAULT_ENGINE
+from kokorodoki.engines import ENGINES as ENGINE_TABLE
 from kokorodoki.gui.core import (
     ENGINES,
     MAP_MODES,
@@ -22,6 +25,8 @@ from kokorodoki.gui.core import (
     TEXT_SIZES,
     THEME_CHOICES,
     avatar_colours,
+    engine_badges,
+    engine_note,
     voice_groups,
     voice_name,
 )
@@ -40,6 +45,22 @@ from kokorodoki.gui.widgets import (
 )
 from kokorodoki.languages import get_language_map, get_voices
 
+# Shown in About; the cloning terms are Kyutai's, summed up
+CREDITS = [
+    ("Kokoro", "Kokoro 82M by hexgrad, Apache-2.0."),
+    ("Paradee", "Paradee 8M by Sahil Mahendrakar, code and weights Apache-2.0."),
+    (
+        "Pocket TTS",
+        "By Kyutai: code MIT, weights CC-BY-4.0 (arXiv 2509.06926). Its built-in "
+        "voices come from CC0 and CC BY 4.0 recordings.",
+    ),
+    (
+        "Copying a voice",
+        "Kyutai's terms forbid copying a voice without the speaker's explicit and "
+        "lawful consent, and presenting what it makes as real recordings of a "
+        "person. Copied voices stay on this computer.",
+    ),
+]
 SOURCE_URL = "https://github.com/qorvyx/kokorodoki"
 ISSUES_URL = "https://github.com/qorvyx/kokorodoki/issues"
 
@@ -49,6 +70,10 @@ class VoiceSheet(QFrame):
 
     voice_chosen = Signal(str)
     language_chosen = Signal(str)
+    engine_chosen = Signal(str)
+    add_voice_requested = Signal()
+    preview_requested = Signal(str)
+    delete_requested = Signal(str)
     close_requested = Signal()
     WIDTH = 392
 
@@ -80,32 +105,56 @@ class VoiceSheet(QFrame):
         top_layout.setContentsMargins(24, 0, 24, 12)
         top_layout.setSpacing(6)
         top_layout.addWidget(label("Engine", role="muted"))
+        self.engine_id = "kokoro"
+        self.can_clone = False
+        # The engine being switched to, None when none is loading
+        self.loading_engine: str | None = None
+        self.marked_engine: str | None = None
+        # The current engine's voices and languages
+        self.voices = get_voices()
+        self.language_codes = list(get_language_map())
         self.engine_rows: dict[str, RowButton] = {}
-        self.engine_badges: dict[str, QLabel] = {}
+        self.engine_badges: dict[str, list[QLabel]] = {}
+        self.engine_notes: dict[str, QLabel] = {}
+        self.engine_radios: dict[str, QLabel] = {}
         engines = QButtonGroup(self)
         for engine in ENGINES:
             row = RowButton("EngineRow")
             row.setAccessibleName(f"{engine.name} engine")
             radio = QLabel()
             radio.setFixedSize(18, 18)
-            # Only Kokoro exists yet, so it is always the chosen one
-            icons.set(radio, "radio", "accent", 18)
+            icons.set(radio, "radio-off", "muted", 18)
             texts = QVBoxLayout()
             texts.setSpacing(0)
             name = label(engine.name, "RowName")
             detail = label(engine.description, "RowDetail")
+            note = label("", "RowNote")
+            note.setWordWrap(True)
+            note.hide()
             texts.addWidget(name)
             texts.addWidget(detail)
-            badge = label("")
-            badge.setProperty("kind", "badge")
-            transparent(radio, name, detail, badge)
+            texts.addWidget(note)
+            badges = QVBoxLayout()
+            badges.setSpacing(4)
+            pair = [label(""), label("")]
+            for badge in pair:
+                badge.setProperty("kind", "badge")
+                badge.hide()
+                badges.addWidget(badge, 0, Qt.AlignmentFlag.AlignRight)
+            badges.addStretch()
+            transparent(radio, name, detail, note, *pair)
             row.row.addWidget(radio, 0, Qt.AlignmentFlag.AlignTop)
             row.row.addLayout(texts, 1)
-            row.row.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+            row.row.addLayout(badges)
+            row.clicked.connect(
+                lambda _=False, engine_id=engine.id: self._engine_picked(engine_id)
+            )
             engines.addButton(row)
             top_layout.addWidget(row)
             self.engine_rows[engine.id] = row
-            self.engine_badges[engine.id] = badge
+            self.engine_badges[engine.id] = pair
+            self.engine_notes[engine.id] = note
+            self.engine_radios[engine.id] = radio
 
         row2 = QGridLayout()
         row2.setHorizontalSpacing(8)
@@ -140,19 +189,26 @@ class VoiceSheet(QFrame):
         layout.addWidget(self.scroll, 1)
         self.voice_group = QButtonGroup(self)
         self.voice_rows: dict[str, RowButton] = {}
+        self.preview_buttons: dict[str, QToolButton] = {}
+        self.delete_buttons: dict[str, QToolButton] = {}
 
-        # "Your voices" and "Add a voice" go here for engines that can clone
-        # (next phase); Kokoro can't, so the footer explains instead
+        # Engines that copy voices get "Add a voice"; the others say why not
         foot = QFrame()
         foot.setObjectName("SheetFoot")
         foot_layout = QHBoxLayout(foot)
         foot_layout.setContentsMargins(24, 12, 24, 12)
         foot_layout.setSpacing(10)
-        info = QLabel()
-        icons.set(info, "info", "muted", 15)
+        self.foot_info = QLabel()
+        icons.set(self.foot_info, "info", "muted", 15)
+        self.add_button = QPushButton("Add a voice")
+        self.add_button.setProperty("kind", "primary")
+        icons.set(self.add_button, "plus", "on-accent", 15)
+        self.add_button.clicked.connect(self.add_voice_requested)
+        self.add_button.hide()
         self.foot_text = label("Kokoro has a fixed set of voices.", role="caption")
         self.foot_text.setWordWrap(True)
-        foot_layout.addWidget(info, 0, Qt.AlignmentFlag.AlignTop)
+        foot_layout.addWidget(self.foot_info, 0, Qt.AlignmentFlag.AlignTop)
+        foot_layout.addWidget(self.add_button)
         foot_layout.addWidget(self.foot_text, 1)
         layout.addWidget(foot)
 
@@ -161,16 +217,94 @@ class VoiceSheet(QFrame):
         if code != self.language:
             self.language_chosen.emit(code)
 
-    def set_state(self, language: str, voice: str, device: str, loading: bool) -> None:
-        """Show the current engine, language and voice"""
-        changed = language != self.language
+    def _engine_picked(self, engine_id: str) -> None:
+        if engine_id != self.engine_id and self.loading_engine is None:
+            self.engine_chosen.emit(engine_id)
+        self._mark_rows()
+
+    def set_state(
+        self,
+        language: str,
+        voice: str,
+        device: str,
+        loading: bool,
+        engine_id: str = DEFAULT_ENGINE,
+        voices: list[str] | None = None,
+        languages: list[str] | None = None,
+        installed: dict[str, bool] | None = None,
+        downloaded: dict[str, bool] | None = None,
+        loading_engine: str | None = None,
+        status: str = "",
+    ) -> None:
+        """Show the current engine, its languages and voices, and the voice"""
+        voices = get_voices() if voices is None else list(voices)
+        languages = list(get_language_map()) if languages is None else list(languages)
+        installed = installed or {}
+        downloaded = downloaded or {}
+        changed = (
+            language != self.language
+            or engine_id != self.engine_id
+            or voices != self.voices
+        )
         self.language, self.voice, self.device = language, voice, device
-        for engine_id, badge in self.engine_badges.items():
-            badge.setText(device or "…")
-            badge.setProperty("tone", "ok" if device == "GPU" else "")
-            badge.style().unpolish(badge)
-            badge.style().polish(badge)
-            self.engine_rows[engine_id].setChecked(engine_id == "kokoro")
+        self.engine_id, self.voices = engine_id, voices
+        self.loading_engine = loading_engine
+        current = next((e for e in ENGINES if e.id == engine_id), None)
+        name = current.name if current is not None else engine_id
+        self.can_clone = bool(current and current.can_clone)
+        self.add_button.setVisible(self.can_clone)
+        self.add_button.setEnabled(not loading)
+        self.foot_info.setVisible(not self.can_clone)
+        if self.can_clone:
+            self.foot_text.setText("From a short recording of one person speaking")
+        else:
+            others = [e.name for e in ENGINES if e.can_clone and installed.get(e.id)]
+            hint = f" To add your own voice, switch to {others[0]}." if others else ""
+            self.foot_text.setText(f"{name} has a fixed set of voices.{hint}")
+        for engine in ENGINES:
+            row = self.engine_rows[engine.id]
+            is_current = engine.id == engine_id
+            for badge, text in zip(
+                self.engine_badges[engine.id],
+                engine_badges(engine, is_current, device) + ["", ""],
+                strict=False,
+            ):
+                badge.setText(text)
+                badge.setVisible(bool(text))
+                gpu = is_current and text == "GPU"
+                badge.setProperty("tone", "ok" if gpu else "")
+                badge.style().unpolish(badge)
+                badge.style().polish(badge)
+            info = ENGINE_TABLE.get(engine.id)
+            ok = installed.get(engine.id, True)
+            note, tip = engine_note(
+                engine.id,
+                ok,
+                downloaded.get(engine.id, True),
+                info.download if info is not None else "",
+            )
+            note_label = self.engine_notes[engine.id]
+            tone = ""
+            if engine.id == loading_engine:
+                note, tone = status or "Loading…", "busy"
+            elif is_current:
+                note = ""
+            note_label.setText(note)
+            note_label.setVisible(bool(note))
+            note_label.setProperty("tone", tone)
+            note_label.style().unpolish(note_label)
+            note_label.style().polish(note_label)
+            row.setToolTip(tip)
+            row.setEnabled(
+                ok and (loading_engine is None or engine.id == loading_engine)
+            )
+        self._mark_rows()
+        if languages != self.language_codes:
+            self.language_codes = languages
+            names = get_language_map()
+            self.languages.clear()
+            for code in languages:
+                self.languages.addItem(names.get(code, code), code)
         index = self.languages.findData(language)
         if index >= 0:
             self.languages.setCurrentIndex(index)
@@ -181,6 +315,23 @@ class VoiceSheet(QFrame):
         elif voice in self.voice_rows:
             self.voice_rows[voice].setChecked(True)
 
+    def _mark_rows(self) -> None:
+        """Check the row of the engine in use, or of the one loading"""
+        marked = self.loading_engine or self.engine_id
+        for row_id, row in self.engine_rows.items():
+            row.setChecked(row_id == marked)
+        if marked != self.marked_engine:
+            # Icons.set keeps a redraw job, so only when the mark moves
+            self.marked_engine = marked
+            for row_id, radio in self.engine_radios.items():
+                on = row_id == marked
+                self.icons.set(
+                    radio,
+                    "radio" if on else "radio-off",
+                    "accent" if on else "muted",
+                    18,
+                )
+
     def rebuild(self) -> None:
         """List the language's voices that match the search"""
         while self.list_layout.count():
@@ -188,9 +339,21 @@ class VoiceSheet(QFrame):
             if item.widget() is not None:
                 item.widget().deleteLater()
         self.voice_rows = {}
-        for title, voices in voice_groups(
-            get_voices(), self.language, self.search.text()
-        ):
+        self.preview_buttons = {}
+        self.delete_buttons = {}
+        query = self.search.text()
+        groups = voice_groups(self.voices, self.language, query, self.engine_id)
+        if self.can_clone and not query.strip():
+            if not any(voices[0].startswith("user:") for _, voices in groups):
+                language = get_language_map().get(self.language, self.language)
+                self.list_layout.addWidget(label("Your voices", "GroupTitle"))
+                empty = label(
+                    f"None for {language} yet. Add one from a recording below.",
+                    "EmptyGroup",
+                )
+                empty.setWordWrap(True)
+                self.list_layout.addWidget(empty)
+        for title, voices in groups:
             self.list_layout.addWidget(label(title, "GroupTitle"))
             for voice in voices:
                 self.list_layout.addWidget(self._voice_row(voice))
@@ -213,6 +376,21 @@ class VoiceSheet(QFrame):
         transparent(title, detail)
         row.row.addWidget(avatar)
         row.row.addLayout(texts, 1)
+        if voice.startswith("user:"):
+            play = tool_button(f"Hear {name}", "preview")
+            self.icons.set(play, "play", "ink", 13)
+            play.clicked.connect(
+                lambda _=False, voice=voice: self.preview_requested.emit(voice)
+            )
+            delete = tool_button(f"Delete {name}", "danger")
+            self.icons.set(delete, "trash", "danger", 16)
+            delete.clicked.connect(
+                lambda _=False, voice=voice: self.delete_requested.emit(voice)
+            )
+            row.row.addWidget(play)
+            row.row.addWidget(delete)
+            self.preview_buttons[voice] = play
+            self.delete_buttons[voice] = delete
         row.setChecked(voice == self.voice)
         row.clicked.connect(lambda _=False, voice=voice: self.voice_chosen.emit(voice))
         self.voice_group.addButton(row)
@@ -378,7 +556,7 @@ class SettingsView(QWidget):
         self.device_badge.setProperty("kind", "badge")
         self.device_hint = self._row(
             layout,
-            "Kokoro runs on",
+            "Speech runs on",
             "Start with --device cpu or --device cuda to change it",
             self.device_badge,
         )
@@ -405,7 +583,8 @@ class SettingsView(QWidget):
         self._row(
             layout,
             "Engines",
-            "Kokoro 82M, downloaded on first use into the Hugging Face cache",
+            "Each engine downloads its model the first time it is picked, into "
+            "the Hugging Face cache",
             folder,
         )
         layout.addStretch()
@@ -476,7 +655,22 @@ class SettingsView(QWidget):
             facts.addWidget(value, i, 1)
             self.facts[key] = value
         layout.addLayout(facts)
-        layout.addSpacing(24)
+        layout.addSpacing(28)
+        layout.addWidget(label("Engines and their licences", "SettingName"))
+        layout.addSpacing(8)
+        for name, text in CREDITS:
+            row = QHBoxLayout()
+            row.setSpacing(16)
+            title = label(name, role="muted")
+            title.setFixedWidth(150)
+            body = label(text)
+            body.setWordWrap(True)
+            body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            row.addWidget(title, 0, Qt.AlignmentFlag.AlignTop)
+            row.addWidget(body, 1)
+            layout.addLayout(row)
+            layout.addSpacing(10)
+        layout.addSpacing(14)
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
         source = QPushButton("Source code")

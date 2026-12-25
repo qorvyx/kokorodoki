@@ -209,8 +209,12 @@ def test_voice_names_and_groups():
 
 
 def test_engines_come_from_one_list():
-    assert [engine.id for engine in ENGINES] == ["kokoro"]
-    assert not ENGINES[0].can_clone
+    from kokorodoki.engines import ENGINES as REGISTRY
+
+    # The same engines as the registry, in its order
+    assert [engine.id for engine in ENGINES] == list(REGISTRY)
+    # Cloning only where the registry has it
+    assert [e.can_clone for e in ENGINES] == [i.cloning for i in REGISTRY.values()]
 
 
 def test_pick_font_takes_first_installed():
@@ -321,11 +325,59 @@ def test_sentence_weights_follow_time():
     assert sentence_weights([30, 15], {0: 5.0}, equal=True) == [1.0, 1.0]
 
 
+def test_sentence_times_keep_only_the_latest_reading():
+    from kokorodoki.gui.core import SentenceTimes
+
+    times = SentenceTimes()
+    # Pocket: four streamed chunks, then Paradee reads it again in one
+    for part in range(4):
+        times.add(0, part, 3.0, (1, 0), 5 * (part + 1), 20)
+    assert times.durations([300], [20], 15.0) == {0: 12.0}
+    times.add(0, 0, 11.0, (2, 0), 20, 20)
+    assert times.parts == {0: {0: 11.0}}
+    assert times.durations([300], [20], 15.0) == {0: 11.0}
+    # A new generation mid-sentence (speed change) drops the parts after it
+    times.add(0, 1, 2.0, (2, 1), 20, 20)
+    assert times.parts == {0: {0: 11.0, 1: 2.0}}
+
+
+def test_sentence_times_estimate_the_rest_of_a_sentence():
+    from kokorodoki.gui.core import SentenceTimes
+
+    times = SentenceTimes()
+    times.add(0, 0, 2.0, (1, 0), 5, 20)
+    # A quarter heard in 2 s; the rest is estimated from 300 chars at 15/s
+    assert times.durations([300], [20], 15.0) == {0: 2.0 + 20.0 * 0.75}
+    times.finish(0)
+    assert times.durations([300], [20], 15.0) == {0: 2.0}
+    # Without word counts: never less than the estimate until it ends
+    times.add(1, 0, 1.0, (1, 0))
+    assert times.durations([300, 30], [20, 0], 15.0)[1] == 2.0
+    times.reset()
+    assert times.durations([300], [20], 15.0) == {}
+
+
+def test_sentence_times_give_a_whole_sentence_to_the_rate_once():
+    from kokorodoki.gui.core import SentenceTimes
+
+    times = SentenceTimes()
+    times.add(0, 0, 1.0, (1, 0), 2, 4)
+    assert times.heard(0) is None
+    times.add(0, 1, 1.5, (1, 0), 4, 4)
+    assert times.heard(0) == 2.5
+    assert times.heard(0) is None
+    # Ended by a skip, not by its words: not a full reading
+    times.add(1, 0, 1.0, (1, 0), 1, 4)
+    times.finish(1)
+    assert times.heard(1) is None
+
+
 def test_short_error_has_no_details():
     from kokorodoki.gui.core import error_banner, short_error
 
     oom = "CUDA out of memory. Tried to allocate 2.00 GiB (GPU 0; 3.8 GiB total)\nTrace"
     assert short_error(oom) == "out of memory"
+    assert short_error("CUBLAS_STATUS_ALLOC_FAILED") == "out of memory"
     assert short_error("RuntimeError: the model broke") == "the model broke"
     assert len(short_error("x" * 500)) <= 80
     assert "\n" not in short_error("first\nsecond")

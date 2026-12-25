@@ -7,6 +7,38 @@ patch versions only fix bugs).
 
 ## [Unreleased]
 
+### Added
+- Paradee-8M engine (optional `paradee` extra): `--engine paradee`, `!engine paradee`,
+  `doki --engine paradee`, voices as `paradee:<voice>`. American and British English,
+  Spanish, French and Hindi, on the CPU, with word timing for the GUI highlight.
+- Pocket TTS engine (optional `pocket` extra): `--engine pocket`, 25 voices that read
+  English, Spanish, French, Italian, Portuguese and the new languages German (`de`) and
+  Dutch (`nl`), on the CPU. `!clone <file> <name>` in the console copies a voice (needs
+  Kyutai's gated weights and a Hugging Face token, and asks for the speaker's consent);
+  copied voices are `user:<name>`. `--setup --engine pocket` downloads it ahead.
+- Engines without their own speed control are time-stretched (pitch kept), and their
+  word highlight follows the stretched audio.
+- `--list-engines` shows each engine's download size.
+- GUI: the voice sheet switches engines (loaded in the background, with the status
+  shown; engines not installed are greyed out with the install command, first-download
+  sizes are shown). The engine and each engine's language and voice are remembered;
+  `--engine` wins. The speed slider says when the audio is stretched.
+- GUI: **Your voices** for Pocket TTS, with play and delete, and **Add a voice** from a
+  file or a microphone recording, behind a consent box. Without access to Kyutai's
+  gated weights it shows the Hugging Face steps; it never stores the token. The first
+  Pocket pick asks whether to download the cloning weights so they aren't fetched
+  twice, and offers once to delete the copy without cloning.
+- About lists the engines' licences (Paradee Apache-2.0; Pocket TTS code MIT, weights
+  CC-BY-4.0) and Kyutai's terms for copying a voice.
+
+### Fixed
+- Changing the engine stops the reading first and waits while an audio export runs
+  (the export is never cut off); the old engine's model is freed in every language.
+  If neither the new nor the old engine loads, the error names both and reading
+  says no engine is loaded instead of crashing.
+- `!voice engine:voice` and `!engine` check the voice or engine before stopping the
+  reading; `--voice` is checked against the chosen engine's voices.
+
 ### Changed
 - The code is now a `kokorodoki` package (`src/kokorodoki/`, GUI in
   `kokorodoki.gui`), and `python -m kokorodoki` works. The commands stay the same; a
@@ -14,6 +46,8 @@ patch versions only fix bugs).
 - Docs moved to `docs/` (`windows.md`, `srt.md`, `docker.md`, `releasing.md`), sample
   files to `examples/`, the `uv run` wrapper scripts to `scripts/`, and the Docker
   image's `requirements.txt` to `docker/`.
+- The time-stretch for engines without a speed control (Pocket TTS) uses WSOLA instead
+  of a phase vocoder: sped-up voices no longer sound reverberant, and it starts faster.
 
 ## [0.2.0] - 2026-12-19
 

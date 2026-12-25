@@ -1,9 +1,10 @@
 """Text splitting into sentences and chunks, and word timings of a chunk"""
 
 import os
-import platform
 import re
 from dataclasses import dataclass
+
+from kokorodoki.config import user_data_dir
 
 
 def nltk_data_dir() -> str | None:
@@ -15,11 +16,7 @@ def nltk_data_dir() -> str | None:
     """
     if os.environ.get("NLTK_DATA"):
         return None
-    if platform.system() == "Windows":
-        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    return os.path.join(base, "nltk_data")
+    return os.path.join(user_data_dir(), "nltk_data")
 
 
 def split_by_words(chunk: str, max_len: int) -> list[str]:
@@ -154,7 +151,12 @@ def chunk_words(
             out.append((word.strip(), float(start), float(end)))
             last = end
         return out
-    parts = graphemes.split()
+    return estimate_words(graphemes, duration)
+
+
+def estimate_words(text: str, duration: float) -> list[tuple[str, float, float]]:
+    """Each word of a chunk with times shared out by characters over its duration"""
+    parts = text.split()
     total = sum(len(part) + 1 for part in parts)
     out = []
     at = 0

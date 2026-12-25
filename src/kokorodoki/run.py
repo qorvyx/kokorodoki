@@ -5,8 +5,11 @@ import socket
 import sys
 import threading
 import time
-import warnings
+from collections.abc import Callable
 
+import nltk
+
+from kokorodoki.args import Args, get_input
 from kokorodoki.config import (
     BIND_HOST,
     CLIENT_TIMEOUT,
@@ -16,48 +19,28 @@ from kokorodoki.config import (
     MAX_SPEED,
     MIN_SPEED,
     PROMPT,
-    REPO_ID,
     TIMEOUT,
     console,
 )
-
-with console.status(
-    "[yellow]Initializing Kokoro...[/]",
-    spinner="dots",
-    spinner_style="yellow",
-    speed=0.8,
-):
-    # Ignoring the following warnings:
-    # 1. RNN dropout warning (UserWarning) - Expected behavior when dropout > 0 with num_layers=1
-    # 2. weight_norm deprecation (FutureWarning) - Still functional, will update when PyTorch removes it
-    # These are safe to suppress as they don't affect model behavior.
-    warnings.filterwarnings(
-        "ignore",
-        message="dropout option adds dropout after all but last recurrent layer",
-        category=UserWarning,
-        module="torch.nn.modules.rnn",
-    )
-    warnings.filterwarnings(
-        "ignore",
-        message=r"`torch\.nn\.utils\.weight_norm` is deprecated",
-        category=FutureWarning,
-        module="torch.nn.utils.weight_norm",
-    )
-    from kokoro import KPipeline
-console.print("[bold green]Kokoro initialized!")
-
-import nltk
-
-from kokorodoki.args import Args, get_input
 from kokorodoki.console import (
     clear_history,
+    display_engines,
     display_help,
     display_languages,
     display_status,
     display_voices,
     format_status,
 )
-from kokorodoki.languages import get_language_map, get_voices
+from kokorodoki.engines import (
+    ENGINES,
+    Engine,
+    consistent_settings,
+    engine_problem,
+    get_engine,
+    parse_voice,
+    voice_language,
+)
+from kokorodoki.languages import get_language_map
 from kokorodoki.memory import get_rss_mb, over_memory_limit, restart_argv
 from kokorodoki.ocr import OcrJob, OcrReader, OcrResult, ocr_text
 from kokorodoki.player import TTSPlayer
@@ -77,6 +60,11 @@ from kokorodoki.text import nltk_data_dir, split_text_to_sentences
 
 # Seconds to wait before accepting again after a passing accept() error
 ACCEPT_RETRY_DELAY = 0.5
+
+
+def status_line(message: str) -> None:
+    """Show a loading or download message in the console"""
+    console.print(f"[yellow]{message}[/]")
 
 
 def stop_and_wait(player: TTSPlayer) -> None:
@@ -111,52 +99,61 @@ def ensure_nltk_data() -> None:
         console.print("[bold green]Downloading nltk tokenizers finished!")
 
 
-def load_pipeline(language: str, device: str | None) -> KPipeline:
-    """Load Kokoro for a language and make sure nltk can split sentences"""
-    pipeline = KPipeline(lang_code=language, repo_id=REPO_ID, device=device)
+def load_engine(
+    engine_id: str,
+    language: str,
+    device: str | None,
+    on_status=None,
+) -> Engine:
+    """Load an engine for a language and make sure nltk can split sentences"""
+    engine = get_engine(engine_id, device)
+    engine.load(language, on_status)
     ensure_nltk_data()
-    return pipeline
+    return engine
 
 
 def start(args: Args) -> None:
     """Initialize and run"""
     try:
+        name = ENGINES[args.engine].name
         with console.status(
-            "[yellow]Initializing Kokoro pipeline...[/]",
+            f"[yellow]Initializing {name}...[/]",
             spinner="dots",
             spinner_style="yellow",
             speed=0.8,
         ):
-            # Initialize TTS pipeline
-            pipeline = KPipeline(
-                lang_code=args.language, repo_id=REPO_ID, device=args.device
-            )
-        console.print("[bold green]Kokoro pipeline initialized!")
+            engine = get_engine(args.engine, args.device)
+            engine.load(args.language)
+        console.print(f"[bold green]{name} initialized!")
 
         ensure_nltk_data()
 
         if args.setup:
+            # The voice's files too, for engines that fetch them on first use
+            fetch_voice = getattr(engine, "fetch_voice", None)
+            if fetch_voice is not None:
+                fetch_voice(args.voice)
             # Pre-download the OCR model, which is otherwise loaded on first use
             OcrReader(args.language).load()
             return
         elif args.daemon:
             run_daemon(
-                pipeline,
+                engine,
                 args.language,
                 args.voice,
                 args.speed,
                 args.device,
                 args.verbose,
                 args.port,
-                get_max_memory(args.max_memory, pipeline),
+                args.max_memory,
             )
         elif args.all_voices and args.input_text:
             run_with_all(
-                pipeline, args.language, args.speed, args.verbose, args.input_text
+                engine, args.language, args.speed, args.verbose, args.input_text
             )
         elif args.input_text and args.is_srt_file:
             run_srt_cli(
-                pipeline,
+                engine,
                 args.language,
                 args.voice,
                 args.speed,
@@ -166,7 +163,7 @@ def start(args: Args) -> None:
             )
         elif args.input_text:
             run_cli(
-                pipeline,
+                engine,
                 args.language,
                 args.voice,
                 args.speed,
@@ -176,7 +173,7 @@ def start(args: Args) -> None:
             )
         else:
             run_console(
-                pipeline,
+                engine,
                 args.language,
                 args.voice,
                 args.speed,
@@ -198,18 +195,246 @@ def start(args: Args) -> None:
             console.print("[dim]Run with --verbose for the full traceback.[/]")
 
 
-def get_max_memory(max_memory: int | None, pipeline: KPipeline) -> int:
+def voice_target(player: TTSPlayer, arg: str) -> tuple[str, str, str] | None:
+    """(engine, voice, language) a voice or engine:voice names, None if that engine has no such voice"""
+    engine_id, voice = parse_voice(arg.strip(), player.engine.id)
+    if engine_id == player.engine.id:
+        found = player.engine.voice_language(voice)
+    else:
+        found = voice_language(engine_id, voice, player.language)
+    return None if found is None else (engine_id, voice, found)
+
+
+def switch_voice(
+    player: TTSPlayer,
+    arg: str,
+    device: str | None,
+    stop: Callable[[], None],
+    on_status: Callable[[str], None] | None = None,
+) -> bool:
+    """Change to a voice given as voice or engine:voice, loading its engine first
+
+    The voice is checked before anything stops; stop() runs only when the
+    engine changes.
+    """
+    target = voice_target(player, arg)
+    if target is None:
+        return False
+    engine_id, voice, language = target
+    if engine_id != player.engine.id:
+        problem = engine_problem(engine_id)
+        if problem is not None:
+            raise RuntimeError(problem)
+        stop()
+        # Straight in the voice's language, so no other model is loaded first
+        player.change_engine(engine_id, device, on_status, language, voice)
+    return player.change_voice(voice, device, on_status)
+
+
+def parse_engine_args(arg: str) -> tuple[str, str | None, str | None]:
+    """(engine, language, voice) of "!engine <id> [language] [voice]", in any order after the id"""
+    parts = arg.split()
+    if not parts:
+        return "", None, None
+    language = voice = None
+    for part in parts[1:]:
+        if part in get_language_map() and language is None:
+            language = part
+        else:
+            voice = parse_voice(part, parts[0])[1]
+    return parts[0], language, voice
+
+
+def switch_engine(
+    player: TTSPlayer,
+    engine_id: str,
+    device: str | None,
+    stop: Callable[[], None],
+    on_status: Callable[[str], None] | None = None,
+    language: str | None = None,
+    voice: str | None = None,
+) -> str | None:
+    """Change the engine, straight in language and voice when given
+
+    Returns why it can't (checked before stop() runs), else None.
+    """
+    problem = engine_problem(engine_id)
+    if problem is not None:
+        return problem
+    info = ENGINES[engine_id]
+    if language is not None and language not in info.languages:
+        name = get_language_map().get(language, language)
+        return f"{info.name} doesn't read {name}"
+    if voice is not None:
+        found = voice_language(engine_id, voice, language)
+        if found is None or (language is not None and found != language):
+            return f"{info.name} has no voice '{voice}'" + (
+                f" for {get_language_map()[language]}" if language else ""
+            )
+        language = found
+    if engine_id != player.engine.id:
+        stop()
+        player.change_engine(engine_id, device, on_status, language, voice)
+        return None
+    if language is not None and needs_reload(player, language):
+        stop()
+    if language is not None and language != player.language:
+        player.change_language(language, device, voice, on_status)
+    elif voice is not None:
+        player.change_voice(voice, device, on_status)
+    return None
+
+
+def needs_reload(player: TTSPlayer, language: str) -> bool:
+    """Whether a language change swaps the engine's model (Pocket), which stops the reading"""
+    info = ENGINES.get(player.engine.id)
+    return info is not None and (
+        info.model(language) is not None
+        and info.model(language) != info.model(player.language)
+    )
+
+
+def unknown_voice(player: TTSPlayer, arg: str) -> str:
+    """Why a voice isn't the engine's: another engine's name hints at engine:voice"""
+    engine_id, voice = parse_voice(arg.strip(), player.engine.id)
+    if engine_id == player.engine.id:
+        owners = [e for e in ENGINES if e != engine_id and voice_language(e, voice)]
+        if owners:
+            return (
+                f"Voice {voice} is a {ENGINES[owners[0]].name} voice; "
+                f"use {owners[0]}:{voice}"
+            )
+    return "Invalid voice."
+
+
+def parse_clone_args(arg: str) -> tuple[str, str] | None:
+    """(file, name) of "!clone <file> <name>"; a file with spaces is quoted"""
+    import shlex
+
+    try:
+        parts = shlex.split(arg, posix=platform.system() != "Windows")
+    except ValueError:
+        return None
+    if len(parts) < 2:
+        return None
+    path = " ".join(parts[:-1]).strip("\"'")
+    return os.path.expandvars(os.path.expanduser(path)), parts[-1]
+
+
+def offer_ungated_delete(model: str, ask: Callable[[str], str] = input) -> None:
+    """Once the cloning weights are in, offer to delete the ungated copy of the same language"""
+    from kokorodoki.engines import pocket
+
+    if not pocket.ungated_cached(model):
+        return
+    answer = ask(
+        f"The {model.title()} weights without cloning ({pocket.DOWNLOAD_MB} MB) are "
+        "no longer needed. Delete them? (y/N) "
+    )
+    if answer.strip().lower() == "y":
+        freed = pocket.delete_ungated(model)
+        console.print(f"[green]Deleted, {freed // 1_000_000} MB freed[/]")
+
+
+def clone_voice(
+    player: TTSPlayer,
+    arg: str,
+    stop: Callable[[], None],
+    ask: Callable[[str], str] = input,
+) -> str | None:
+    """Copy a voice for the current engine after the user confirms consent
+
+    Returns the new voice id, None if nothing was made. Checks that need no
+    download come first, so without access nothing is fetched.
+    """
+    engine = player.engine
+    if not engine.supports_cloning:
+        console.print(
+            f"[red]{engine.name} can't copy a voice.[/] Switch first: !engine pocket"
+        )
+        return None
+    parsed = parse_clone_args(arg)
+    if parsed is None:
+        console.print("[red]Usage:[/] !clone <file> <name>, e.g. !clone me.wav grandpa")
+        return None
+    path, name = parsed
+    # Imported here: the module is loaded already when the engine is Pocket
+    from kokorodoki.engines import pocket
+
+    if not getattr(engine, "can_clone", False) and not pocket.has_token():
+        console.print(f"[yellow]{pocket.access_steps(False)}[/]")
+        return None
+    if not os.path.isfile(path):
+        console.print(f"[red]No such file:[/] {path}")
+        return None
+    console.print(f"[bold yellow]Consent:[/] {pocket.CONSENT}")
+    answer = ask("Is this your voice, or do you have the speaker's permission? (y/N) ")
+    if answer.strip().lower() != "y":
+        console.print("[yellow]No voice was made.[/]")
+        return None
+    if not engine.can_clone:
+        model = engine.model_name
+        answer = ask(
+            f"Copying a voice needs the {model.title()} cloning weights "
+            f"({pocket.DOWNLOAD_MB} MB download). Download them now? (y/N) "
+        )
+        if answer.strip().lower() != "y":
+            console.print("[yellow]No voice was made.[/]")
+            return None
+        stop()
+        try:
+            with player.infer_lock:
+                engine.enable_cloning(status_line)
+        except Exception as e:
+            console.print(f"[yellow]{e}[/]")
+            return None
+        offer_ungated_delete(model, ask)
+    stop()
+    try:
+        with console.status("[yellow]Copying the voice...[/]", spinner="dots"):
+            # The model isn't thread-safe: no reading runs while it encodes
+            with player.infer_lock:
+                voice = engine.clone(path, name, player.language, consent=True)
+    except Exception as e:
+        console.print(f"[red]The voice was not made:[/] {e}")
+        return None
+    console.print(f"[green]Voice saved:[/] {voice.id}; use it with !voice {voice.id}")
+    return voice.id
+
+
+def get_max_memory(max_memory: int | None, engine: Engine) -> int:
     """Return the daemon's memory limit in MB, the default only applies on CPU"""
     if max_memory is not None:
         return max_memory
-    return DEFAULT_MAX_MEMORY if pipeline.model.device.type == "cpu" else 0
+    return DEFAULT_MAX_MEMORY if engine.device == "cpu" else 0
+
+
+def daemon_memory_limit(
+    max_memory: int | None, engine: Engine, readable: bool = True
+) -> int:
+    """The daemon's limit in MB for the engine loaded now, 0 for none"""
+    return get_max_memory(max_memory, engine) if readable else 0
+
+
+def announce_limit(old: int, new: int) -> int:
+    """Say when the memory limit starts, changes or ends; return the new one"""
+    if new != old:
+        if new > 0:
+            print(f"Restarting when idle above {new} MB")
+        else:
+            print("No memory limit on this device")
+    return new
 
 
 def restart_daemon(server_socket: socket.socket, player: TTSPlayer) -> None:
     """Re-execute the daemon with its arguments and current settings to free memory"""
     server_socket.close()
     sys.stdout.flush()
-    argv = restart_argv(sys.argv, player.language, player.voice, player.speed)
+    # Always a set the parser accepts, also with no engine loaded
+    engine, language, voice = consistent_settings(
+        player.engine.id, player.language, player.voice
+    )
+    argv = restart_argv(sys.argv, language, voice, player.speed, engine)
     if os.path.basename(argv[0]) == "__main__.py":
         # Started with python -m kokorodoki (the Docker image does this)
         argv = ["-m", "kokorodoki", *argv[1:]]
@@ -235,7 +460,7 @@ def stop_playback_thread(player: TTSPlayer, thread: threading.Thread | None) -> 
         return
     print("Stopping previous playback...")
     player.stop_playback()
-    # Two generations must never share the pipeline, so there is no time limit
+    # Two generations must never share the engine, so there is no time limit
     thread.join(TIMEOUT)
     if thread.is_alive():
         print(f"Playback still ending after {TIMEOUT}s, waiting for it...")
@@ -326,16 +551,16 @@ def accept_clients(
 
 
 def run_daemon(
-    pipeline: KPipeline,
+    engine: Engine,
     language: str,
     voice: str,
     speed: float,
     device: str | None,
     verbose: bool,
     port: int,
-    max_memory: int,
+    max_memory: int | None,
 ) -> None:
-    """Start daemon mode"""
+    """Start daemon mode; max_memory None is the default for the engine's device"""
     current_thread = None
     # A !pause that came while an image was being read, so its text starts paused
     pause_ocr_text = False
@@ -344,20 +569,24 @@ def run_daemon(
     ocr_job = OcrJob()
     # Only restart once something was read, so a low limit can't loop
     has_spoken = False
-    player = TTSPlayer(pipeline, language, voice, speed, verbose)
+    player = TTSPlayer(engine, language, voice, speed, verbose)
+    # The player owns the engine: an engine change must free it
+    del engine
     image_reader = OcrReader(language)
 
-    if max_memory > 0 and get_rss_mb() is None:
+    readable = get_rss_mb() is not None
+    if not readable and get_max_memory(max_memory, player.engine) > 0:
         print("Memory usage can't be read here, --max-memory is ignored.")
-        max_memory = 0
-    elif max_memory > 0:
-        print(f"Restarting when idle above {max_memory} MB")
+    # Decided again after each engine change: a CPU engine needs the guard
+    limit = announce_limit(0, daemon_memory_limit(max_memory, player.engine, readable))
 
     def handle_command(cmd: str, arg: str) -> None:
         """Run one !command"""
         nonlocal current_thread, has_spoken, pause_ocr_text
         if cmd == "!lang":
-            if player.change_language(arg, device):
+            if needs_reload(player, arg):
+                stop_playback_thread(player, current_thread)
+            if player.change_language(arg, device, on_status=print):
                 print(f"Language changed to: {player.languages[arg]}")
                 image_reader.set_language(arg)
             else:
@@ -365,15 +594,46 @@ def run_daemon(
 
         elif cmd == "!voice":
             language = player.language
-            if player.change_voice(arg, device):
+            if switch_voice(
+                player,
+                arg,
+                device,
+                lambda: stop_playback_thread(player, current_thread),
+                print,
+            ):
                 if player.language != language:
                     print(
                         f"Language changed to {player.languages[player.language]} to match the voice"
                     )
                     image_reader.set_language(player.language)
-                print(f"Voice changed to: {arg}")
+                print(f"Voice changed to: {player.voice}")
             else:
-                print("Invalid voice.")
+                print(unknown_voice(player, arg))
+
+        elif cmd == "!engine":
+            language = player.language
+            engine_id, new_language, new_voice = parse_engine_args(arg)
+            problem = switch_engine(
+                player,
+                engine_id,
+                device,
+                lambda: stop_playback_thread(player, current_thread),
+                print,
+                new_language,
+                new_voice,
+            )
+            if problem is not None:
+                print(problem)
+                return
+            if player.language != language:
+                image_reader.set_language(player.language)
+            print(f"Engine changed to: {player.engine.name}, voice: {player.voice}")
+
+        elif cmd == "!list_engines":
+            display_engines()
+
+        elif cmd == "!clone":
+            print("!clone works in the console only: run kokorodoki without --daemon")
 
         elif cmd == "!speed":
             try:
@@ -442,12 +702,11 @@ def run_daemon(
                     idle = not ocr_job.busy() and (
                         current_thread is None or not current_thread.is_alive()
                     )
-                    if (
-                        has_spoken
-                        and idle
-                        and over_memory_limit(get_rss_mb(), max_memory)
-                    ):
-                        print(f"Memory above {max_memory} MB while idle, restarting...")
+                    limit = announce_limit(
+                        limit, daemon_memory_limit(max_memory, player.engine, readable)
+                    )
+                    if has_spoken and idle and over_memory_limit(get_rss_mb(), limit):
+                        print(f"Memory above {limit} MB while idle, restarting...")
                         restart_daemon(server_socket, player)
                     continue
                 if data is None:
@@ -534,7 +793,7 @@ def run_daemon(
                 )
             # Spoken with the current language and voice, which match each other
             run_cli(
-                player.pipeline,
+                player.engine,
                 player.language,
                 player.voice,
                 player.speed,
@@ -547,7 +806,7 @@ def run_daemon(
 
 
 def run_with_all(
-    pipeline: KPipeline,
+    engine: Engine,
     language: str,
     speed: float,
     verbose: bool,
@@ -557,9 +816,9 @@ def run_with_all(
     console.print(
         f"\n[bold blue]Reading with all available {get_language_map()[language]} voices[/]\n"
     )
-    target_voices = [voice for voice in get_voices() if voice.startswith(language)]
+    target_voices = [voice.id for voice in engine.voices(language)]
 
-    player = TTSPlayer(pipeline, language, target_voices[0], speed, verbose)
+    player = TTSPlayer(engine, language, target_voices[0], speed, verbose)
     sentences = split_text_to_sentences(input_text, player.nltk_language)
     try:
         for voice in target_voices:
@@ -574,7 +833,7 @@ def run_with_all(
 
 
 def run_cli(
-    pipeline: KPipeline,
+    engine: Engine,
     language: str,
     voice: str,
     speed: float,
@@ -583,7 +842,7 @@ def run_cli(
     output_file: str | None,
 ) -> None:
     """Generate audio"""
-    player = TTSPlayer(pipeline, language, voice, speed, verbose)
+    player = TTSPlayer(engine, language, voice, speed, verbose)
     sentences = split_text_to_sentences(input_text, player.nltk_language)
     if output_file is None:
         try:
@@ -602,7 +861,7 @@ def run_cli(
 
 
 def run_srt_cli(
-    pipeline: KPipeline,
+    engine: Engine,
     language: str,
     voice: str,
     speed: float,
@@ -611,7 +870,7 @@ def run_srt_cli(
     output_file: str | None,
 ) -> None:
     """Generate timed audio from SRT file"""
-    player = TTSPlayer(pipeline, language, voice, speed, verbose)
+    player = TTSPlayer(engine, language, voice, speed, verbose)
 
     if output_file is None:
         output_file = "srt_output.wav"
@@ -630,7 +889,7 @@ def run_srt_cli(
 
 
 def run_console(
-    pipeline: KPipeline,
+    engine: Engine,
     language: str,
     voice: str,
     speed: float,
@@ -642,7 +901,9 @@ def run_console(
 ) -> None:
     """Run an interactive TTS session with dynamic settings."""
 
-    player = TTSPlayer(pipeline, language, voice, speed, verbose, ctrl_c_off)
+    player = TTSPlayer(engine, language, voice, speed, verbose, ctrl_c_off)
+    # The player owns the engine: an engine change must free it
+    del engine
 
     console.rule("[bold green]Interactive TTS started[/]")
     display_help()
@@ -665,7 +926,10 @@ def run_console(
                 arg = parts[1] if len(parts) > 1 else ""
 
                 if cmd == "!lang":
-                    if player.change_language(arg, device):
+                    if needs_reload(player, arg):
+                        # The model is swapped: the reading stops first, as for !engine
+                        stop_and_wait(player)
+                    if player.change_language(arg, device, on_status=status_line):
                         console.print(
                             f"[green]Language changed to:[/] {player.languages[arg]}"
                         )
@@ -675,14 +939,16 @@ def run_console(
 
                 elif cmd == "!voice":
                     language = player.language
-                    if player.change_voice(arg, device):
+                    if switch_voice(
+                        player, arg, device, lambda: stop_and_wait(player), status_line
+                    ):
                         if player.language != language:
                             console.print(
                                 f"[green]Language changed to {player.languages[player.language]} to match the voice[/]"
                             )
-                        console.print(f"[green]Voice changed to:[/] {arg}")
+                        console.print(f"[green]Voice changed to:[/] {player.voice}")
                     else:
-                        console.print("[red]Invalid voice.[/]")
+                        console.print(f"[red]{unknown_voice(player, arg)}[/]")
                         console.print("Use !list_voices to see options.")
 
                 elif cmd == "!speed":
@@ -712,14 +978,46 @@ def run_console(
                 elif cmd in ("!n", "!next"):
                     player.skip_sentence()
 
+                elif cmd == "!engine":
+                    engine_id, new_language, new_voice = parse_engine_args(arg)
+                    problem = engine_problem(engine_id)
+                    if problem is None:
+                        with console.status(
+                            f"[yellow]Loading {ENGINES[engine_id].name}...[/]",
+                            spinner="dots",
+                            spinner_style="yellow",
+                        ):
+                            problem = switch_engine(
+                                player,
+                                engine_id,
+                                device,
+                                lambda: stop_and_wait(player),
+                                None,
+                                new_language,
+                                new_voice,
+                            )
+                    if problem is not None:
+                        console.print(f"[red]{problem}[/]")
+                    else:
+                        console.print(
+                            f"[green]Engine changed to:[/] {player.engine.name}, "
+                            f"voice: {player.voice}"
+                        )
+
+                elif cmd == "!list_engines":
+                    display_engines()
+
+                elif cmd == "!clone":
+                    clone_voice(player, arg, lambda: stop_and_wait(player))
+
                 elif cmd == "!list_langs":
                     display_languages()
 
                 elif cmd == "!list_voices":
-                    display_voices(player.language)
+                    display_voices(player.language, player.engine.id)
 
                 elif cmd == "!list_all_voices":
-                    display_voices()
+                    display_voices(engine_id=player.engine.id)
 
                 elif cmd in ("!help", "!h"):
                     display_help()
@@ -743,7 +1041,9 @@ def run_console(
                         console.print("[green]Ctrl+C gives a new line")
 
                 elif cmd == "!status":
-                    display_status(player.language, player.voice, player.speed)
+                    display_status(
+                        player.language, player.voice, player.speed, player.engine.name
+                    )
 
                 elif cmd == "!verbose":
                     player.verbose = not player.verbose

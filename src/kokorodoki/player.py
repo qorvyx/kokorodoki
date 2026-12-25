@@ -8,10 +8,8 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import nullcontext
 
-import librosa
 import numpy as np
 import soundfile as sf
-from kokoro import KPipeline
 from rich.progress import (
     BarColumn,
     Progress,
@@ -20,12 +18,20 @@ from rich.progress import (
     TimeElapsedColumn,
 )
 
-from kokorodoki.audio import AudioDeviceError, AudioPlayer
-from kokorodoki.config import MAX_SPEED, MIN_SPEED, REPO_ID, SAMPLE_RATE, console
-from kokorodoki.languages import get_language_map, get_nltk_language, get_voices
+from kokorodoki.audio import AudioDeviceError, AudioPlayer, trim_bounds
+from kokorodoki.config import MAX_SPEED, MIN_SPEED, SAMPLE_RATE, TIMEOUT, console
+from kokorodoki.engines.base import Chunk, Engine, NoEngine
+from kokorodoki.engines.stretch import stretch
+from kokorodoki.languages import get_language_map, get_nltk_language
 from kokorodoki.memory import release_memory
 from kokorodoki.srt import parse_srt_file
-from kokorodoki.text import ChunkInfo, chunk_words, split_text_to_sentences, spoken_text
+from kokorodoki.text import (
+    ChunkInfo,
+    chunk_words,
+    estimate_words,
+    split_text_to_sentences,
+    spoken_text,
+)
 
 # Chunks generated ahead of playback; generation waits while the queue is
 # full, so a long text never holds all of its audio in memory
@@ -167,26 +173,37 @@ class TimedWriter:
         self.written = frame
 
 
+# Seconds an engine change waits for a CPU engine's sentence to be made
+SLOW_STOP_TIMEOUT = 120
+
+
+class EngineBusy(RuntimeError):
+    """An engine change refused because a reading or export didn't stop"""
+
+
+class EngineLoadError(RuntimeError):
+    """Neither the new engine nor the old one could be loaded"""
+
+
 class TTSPlayer:
     """Class to handle TTS generation and playback."""
 
     def __init__(
         self,
-        pipeline: KPipeline,
+        engine: Engine,
         language: str,
         voice: str,
         speed: float,
         verbose: bool,
         ctrl_c_off: bool = False,
     ):
-        self.pipeline = pipeline
+        self.engine = engine
         self.language = language
         self.nltk_language = get_nltk_language(self.language)
         self.voice = voice
         self.speed = speed
         self.verbose = verbose
         self.languages = get_language_map()
-        self.voices = get_voices()
         # Each speak() gets a new queue and stop event, so an older playback
         # that is still ending can't take from or be resumed by a newer one
         self.audio_queue = queue.Queue(maxsize=MAX_QUEUED_CHUNKS)
@@ -204,59 +221,251 @@ class TTSPlayer:
         self.device_error: str | None = None
         self.session: Session | None = None
         self.export_error: str | None = None
-        # One pipeline call at a time, so an export can run beside a playback
+        # One engine call at a time, so an export can run beside a playback
         self.infer_lock = threading.Lock()
+        # Stop events of the exports running now, so an engine change can end them
+        self._exports: set = set()
+        self._exports_done = threading.Condition()
 
-    def _chunks(self, generator):
-        """Results of a pipeline call, each made under infer_lock"""
+    def _chunks(self, generator, engine: Engine | None = None):
+        """Chunks of an engine call, each made under infer_lock unless the engine locks itself
+
+        An engine that streams from its own thread (Pocket) takes its own
+        lock, so a call waiting for the model never keeps another from
+        fetching audio it already made.
+        """
+        own = getattr(engine, "locks_itself", False)
+        lock = nullcontext() if own else self.infer_lock
         while True:
-            with self.infer_lock:
+            with lock:
                 output = next(generator, None)
             if output is None:
                 return
             yield output
 
+    @staticmethod
+    def _synthesize(engine: Engine, text: str, voice: str, speed: float, stop):
+        """engine.synthesize, given stop when the engine can end a stream with it"""
+        if getattr(engine, "takes_stop", False):
+            return engine.synthesize(text, voice, speed, stop=stop)
+        return engine.synthesize(text, voice, speed)
+
+    def language_stops_reading(self, new_lang: str) -> bool:
+        """Whether change_language(new_lang) ends the reading to swap models"""
+        needs = getattr(self.engine, "needs_new_model", None)
+        return (
+            new_lang != self.language
+            and needs is not None
+            and new_lang in self.engine.languages()
+            and needs(new_lang)
+        )
+
     def change_language(
-        self, new_lang: str, device: str | None, voice: str | None = None
+        self,
+        new_lang: str,
+        device: str | None,
+        voice: str | None = None,
+        on_status: Callable[[str], None] | None = None,
     ) -> bool:
-        """Change the language and reinitialize the pipeline, voice must match it"""
+        """Change the language and load it in the engine, voice must match it
+
+        Engines with a model per language (Pocket) stop the reading and swap
+        models, so two are never in memory; others keep the running reading.
+        """
         if new_lang == self.language:
             if voice is not None:
                 self.voice = voice
             return True
-        if new_lang in self.languages:
+        engine = self.engine
+        if new_lang in self.languages and new_lang in engine.languages():
+            fresh = getattr(engine, "fresh_for", None)
+            replacement = fresh(new_lang) if fresh is not None else None
+            if replacement is not None:
+                self._replace_engine(replacement, on_status, new_lang, voice)
+                return True
             # Load first, so a failed load keeps the current language.
-            # The loaded model is shared, only the G2P is new.
-            pipeline = KPipeline(
-                lang_code=new_lang,
-                repo_id=REPO_ID,
-                model=self.pipeline.model,
-                device=device,
-            )
+            # Kokoro shares the loaded model, only the G2P is new.
+            new_engine = engine.with_language(new_lang)
             if voice is None:
                 voice = self.voice
-            if not voice.startswith(new_lang):
-                voice = next(
-                    voice for voice in get_voices() if voice.startswith(new_lang)
-                )
+            if new_engine.voice_language(voice) != new_lang:
+                voice = new_engine.voices(new_lang)[0].id
             # Changed together, so a running generation never sees a mix
             with self.lock:
-                self.pipeline = pipeline
+                self.engine = new_engine
                 self.language = new_lang
                 self.voice = voice
                 self.nltk_language = get_nltk_language(self.language)
             return True
         return False
 
-    def change_voice(self, new_voice: str, device: str | None) -> bool:
+    def change_voice(
+        self,
+        new_voice: str,
+        device: str | None,
+        on_status: Callable[[str], None] | None = None,
+    ) -> bool:
         """Change the voice, switching the language to the voice's if it differs"""
-        if new_voice not in self.voices:
+        language = self.engine.voice_language(new_voice)
+        if language is None:
             return False
-        if new_voice.startswith(self.language):
+        if language == self.language:
             self.voice = new_voice
             return True
-        # A voice's first letter is its language code
-        return self.change_language(new_voice[0], device, new_voice)
+        return self.change_language(language, device, new_voice, on_status)
+
+    def change_engine(
+        self,
+        engine_id: str,
+        device: str | None,
+        on_status: Callable[[str], None] | None = None,
+        language: str | None = None,
+        voice: str | None = None,
+    ) -> bool:
+        """Switch to another engine, keeping the current one if it doesn't load
+
+        language and voice, when given, are loaded straight away (a voice of
+        another language never loads the current one first). A running export
+        refuses the change (it isn't cancelled); playback stops first. The old
+        engine is unloaded before the new one loads, so only one is in memory;
+        a failed load reloads the old. If that fails too, the player has no
+        engine until the next change.
+        """
+        # Imported here: the registry imports engine modules only on use
+        from kokorodoki.engines import get_engine
+
+        if engine_id == self.engine.id:
+            return True
+        self._replace_engine(get_engine(engine_id, device), on_status, language, voice)
+        return True
+
+    def _replace_engine(
+        self,
+        engine: Engine,
+        on_status: Callable[[str], None] | None,
+        language: str | None,
+        voice: str | None,
+    ) -> None:
+        """Stop the reading and swap in engine, unloaded, for language and voice"""
+        # Held throughout: an export starting meanwhile waits, then takes the
+        # new engine; one already running blocks the change, untouched
+        with self._exports_done:
+            if self._exports:
+                raise EngineBusy(
+                    "An audio export is running; change the engine once it ends"
+                )
+            self.stop_playback(False)
+            if not self.wait_until_idle(TIMEOUT):
+                # A CPU engine can't be cut mid-sentence: the sentence being
+                # made ends first
+                if on_status is not None:
+                    on_status("Waiting for the sentence being made to finish")
+                limit = SLOW_STOP_TIMEOUT if self.engine.device == "cpu" else 0
+                if not self.wait_until_idle(limit):
+                    raise EngineBusy(
+                        "The reading is still stopping; the engine was not changed, "
+                        "try again"
+                    )
+            self._swap_engine(self.engine, engine, on_status, language, voice)
+
+    def _swap_engine(
+        self,
+        old: Engine,
+        engine: Engine,
+        on_status: Callable[[str], None] | None,
+        language: str | None = None,
+        voice: str | None = None,
+    ) -> None:
+        """Unload old and load engine, under infer_lock so no engine call runs"""
+        languages = engine.languages()
+        if language not in languages:
+            language = self.language if self.language in languages else languages[0]
+        with self.infer_lock:
+            old.unload()
+            try:
+                engine.load(language, on_status)
+            except Exception as error:
+                try:
+                    old.load(self.language, on_status)
+                except Exception as reload_error:
+                    reason = (
+                        f"No engine is loaded: {engine.name} failed ({error}) and "
+                        f"{old.name} failed to load again ({reload_error}); "
+                        "use !engine to load one"
+                    )
+                    with self.lock:
+                        self.engine = NoEngine(reason)
+                    raise EngineLoadError(reason) from reload_error
+                raise
+            if voice is None or engine.voice_language(voice) != language:
+                voice = self.voice
+            if engine.voice_language(voice) != language:
+                voice = engine.voices(language)[0].id
+            with self.lock:
+                self.engine = engine
+                self.language = language
+                self.voice = voice
+                self.nltk_language = get_nltk_language(language)
+
+    def exporting(self) -> bool:
+        """Whether an audio export is running"""
+        with self._exports_done:
+            return bool(self._exports)
+
+    def _start_export(
+        self, stop_event: threading.Event | None
+    ) -> tuple[threading.Event, Engine, str, float]:
+        """Register an export and take its engine, voice and speed
+
+        Under the lock change_engine holds, so an export never takes an
+        engine that is about to be unloaded.
+        """
+        if stop_event is None:
+            stop_event = threading.Event()
+        with self._exports_done:
+            self._exports.add(stop_event)
+            with self.lock:
+                return stop_event, self.engine, self.voice, self.speed
+
+    def _export_ended(self, stop_event: threading.Event) -> None:
+        with self._exports_done:
+            self._exports.discard(stop_event)
+            self._exports_done.notify_all()
+
+    @staticmethod
+    def _prepare(
+        engine: Engine, chunk: Chunk, speed: float = 1.0, words: bool = True
+    ) -> tuple[np.ndarray, list | None]:
+        """A chunk's audio at SAMPLE_RATE and speed with its silence trimmed, and its words' times"""
+        audio = chunk.audio
+        if engine.sample_rate != SAMPLE_RATE:
+            import soxr
+
+            audio = soxr.resample(audio, engine.sample_rate, SAMPLE_RATE)
+        # Engines without a speed input read at 1.0; the audio is stretched instead
+        scale = 1.0
+        if speed != 1 and not engine.supports_speed:
+            audio = stretch(audio, speed)
+            scale = 1 / speed
+        # Trim silence for smooth reading
+        first, last = trim_bounds(audio, TRIM_TOP_DB)
+        start = first if chunk.trim_start else 0
+        end = last if chunk.trim_end else len(audio)
+        trimmed = audio[start:end]
+        if not words:
+            return trimmed, None
+        duration = len(trimmed) / SAMPLE_RATE
+        offset = start / SAMPLE_RATE
+        if chunk.words is not None:
+            timed = []
+            for word, start, end in chunk.words:
+                start = min(duration, max(0.0, start * scale - offset))
+                end = min(duration, max(start, end * scale - offset))
+                timed.append((word, float(start), float(end)))
+            return trimmed, timed
+        if chunk.tokens is not None:
+            return trimmed, chunk_words(chunk.text, chunk.tokens, duration, offset)
+        return trimmed, estimate_words(chunk.text, duration)
 
     def change_speed(self, new_speed: float) -> bool:
         """Change the speech speed."""
@@ -286,19 +495,20 @@ class TTSPlayer:
         if audio_queue is None:
             audio_queue = self.audio_queue
         try:
-            # The text was split for this language, so its pipeline is kept
+            # The text was split for this language, so its engine is kept
             # even if the language changes during the playback
             with self.lock:
-                pipeline, language, voice = self.pipeline, self.language, self.voice
+                engine, language, voice = self.engine, self.language, self.voice
             sentences = [text] if isinstance(text, str) else text
             for index, sentence in enumerate(sentences):
-                # Checked before each pipeline call, so a stopped generation
+                # Checked before each engine call, so a stopped generation
                 # doesn't run inference for another chunk
                 if stop_event.is_set():
                     return
                 # Voice and speed changes apply from the next sentence
-                if self.voice.startswith(language):
-                    voice = self.voice
+                new_voice = self.voice
+                if engine.voice_language(new_voice) == language:
+                    voice = new_voice
                 speed = self.speed
                 spoken = spoken_text(sentence)
                 part = word = 0
@@ -307,45 +517,30 @@ class TTSPlayer:
                     spoken = " ".join(spoken.split()[word:])
                     if not spoken:
                         continue
-                generator = pipeline(
-                    spoken, voice=voice, speed=speed, split_pattern=None
-                )
+                generator = self._synthesize(engine, spoken, voice, speed, stop_event)
 
-                for output in self._chunks(generator):
+                for chunk in self._chunks(generator, engine):
                     if stop_event.is_set():
                         return
 
-                    if output.audio is not None:
-                        audio = output.audio.numpy()
-                        if self.verbose:
-                            console.print(
-                                f"[dim]Generated: {output.graphemes[:30]}...[/]"
-                            )
-                        # Trim silence for smooth reading
-                        trimed_audio, kept = librosa.effects.trim(
-                            audio, top_db=TRIM_TOP_DB
-                        )
-                        duration = len(trimed_audio) / SAMPLE_RATE
-                        words = chunk_words(
-                            output.graphemes,
-                            getattr(output, "tokens", None),
-                            duration,
-                            kept[0] / SAMPLE_RATE,
-                        )
-                        count = len((output.graphemes or "").split())
-                        info = ChunkInfo(
-                            part, words, duration, speed, generation, voice, word, count
-                        )
-                        part += 1
-                        word += count
-                        # Tag each chunk with its sentence so the GUI highlights
-                        # the right one when a sentence yields several chunks.
-                        if not put_unless_stopped(
-                            audio_queue, (first + index, trimed_audio, info), stop_event
-                        ):
-                            return
-                        if stop_event.is_set():
-                            return
+                    if self.verbose:
+                        console.print(f"[dim]Generated: {chunk.text[:30]}...[/]")
+                    trimed_audio, words = self._prepare(engine, chunk, speed)
+                    duration = len(trimed_audio) / SAMPLE_RATE
+                    count = len(chunk.text.split())
+                    info = ChunkInfo(
+                        part, words, duration, speed, generation, voice, word, count
+                    )
+                    part += 1
+                    word += count
+                    # Tag each chunk with its sentence so the GUI highlights
+                    # the right one when a sentence yields several chunks.
+                    if not put_unless_stopped(
+                        audio_queue, (first + index, trimed_audio, info), stop_event
+                    ):
+                        return
+                    if stop_event.is_set():
+                        return
 
             put_unless_stopped(audio_queue, GenerationEnd(generation), stop_event)
         except Exception as e:
@@ -375,8 +570,7 @@ class TTSPlayer:
         # Why the export failed, None if it was saved or cancelled
         self.export_error = None
         # Taken together, so a voice change during an export doesn't mix voices
-        with self.lock:
-            pipeline, voice, speed = self.pipeline, self.voice, self.speed
+        stop_event, engine, voice, speed = self._start_export(stop_event)
         try:
             with (
                 Progress(
@@ -399,27 +593,25 @@ class TTSPlayer:
                 # never held in memory
                 sentences = [text] if isinstance(text, str) else text
                 for done, sentence in enumerate(sentences):
-                    if stop_event is not None and stop_event.is_set():
+                    if stop_event.is_set():
                         return False
                     if on_progress is not None:
                         on_progress(done, len(sentences))
-                    generator = pipeline(
-                        spoken_text(sentence),
-                        voice=voice,
-                        speed=speed,
-                        split_pattern=None,
+                    generator = self._synthesize(
+                        engine, spoken_text(sentence), voice, speed, stop_event
                     )
 
-                    for output in self._chunks(generator):
-                        if output.audio is None:
-                            continue
-                        trimed_audio, _ = librosa.effects.trim(
-                            output.audio.numpy(), top_db=TRIM_TOP_DB
+                    for chunk in self._chunks(generator, engine):
+                        trimed_audio, _ = self._prepare(
+                            engine, chunk, speed, words=False
                         )
                         if out is None:
                             out = sf.SoundFile(part, "w", SAMPLE_RATE, 1, format="WAV")
                         out.write(trimed_audio)
 
+                # A stop can end the last sentence's stream early
+                if stop_event.is_set():
+                    return False
                 if out is None:
                     self.export_error = "No audio was generated"
                     console.print("[bold red]Error:[/] No audio was generated")
@@ -448,6 +640,7 @@ class TTSPlayer:
                 out.close()
             if not saved:
                 discard_partial(part)
+            self._export_ended(stop_event)
             release_memory()
 
     def generate_srt_timed_audio(self, srt_file: str, output_file="Output.wav") -> bool:
@@ -455,6 +648,8 @@ class TTSPlayer:
         # Written aside and moved over output_file once complete
         part = partial_path(output_file)
         saved = False
+        stop_event, engine, voice, speed = self._start_export(None)
+        nltk_language = self.nltk_language
         try:
             # Parse SRT file
             srt_entries = parse_srt_file(srt_file)
@@ -483,28 +678,26 @@ class TTSPlayer:
                     for entry in sorted(
                         srt_entries, key=lambda entry: entry.start_time
                     ):
+                        if stop_event.is_set():
+                            return False
                         # Split text into sentences for better processing
                         # A subtitle's line breaks are layout, not sentence ends
                         sentences = split_text_to_sentences(
-                            entry.text, self.nltk_language, lines=False
+                            entry.text, nltk_language, lines=False
                         )
 
                         # Generate audio for this entry
                         entry_audio_chunks = []
                         for sentence in sentences:
-                            generator = self.pipeline(
-                                sentence,
-                                voice=self.voice,
-                                speed=self.speed,
-                                split_pattern=None,
+                            generator = self._synthesize(
+                                engine, sentence, voice, speed, stop_event
                             )
 
-                            for output in generator:
-                                if output.audio is not None:
-                                    trimmed_audio, _ = librosa.effects.trim(
-                                        output.audio.numpy(), top_db=TRIM_TOP_DB
-                                    )
-                                    entry_audio_chunks.append(trimmed_audio)
+                            for chunk in self._chunks(generator, engine):
+                                trimmed_audio, _ = self._prepare(
+                                    engine, chunk, speed, words=False
+                                )
+                                entry_audio_chunks.append(trimmed_audio)
 
                         if entry_audio_chunks:
                             # Concatenate all audio for this entry
@@ -527,6 +720,8 @@ class TTSPlayer:
 
                         progress.update(task, advance=1)
 
+                    if stop_event.is_set():
+                        return False
                     writer.finish(total_samples)
                 os.replace(part, output_file)
                 saved = True
@@ -544,6 +739,7 @@ class TTSPlayer:
         finally:
             if not saved:
                 discard_partial(part)
+            self._export_ended(stop_event)
             release_memory()
 
     def play_audio(
@@ -639,7 +835,8 @@ class TTSPlayer:
                     elif self.back.is_set():
                         self.audio_player.stop()
                         break
-                    time.sleep(0.2)
+                    # Woken as soon as the clip ends, so the next follows at once
+                    self.audio_player.wait(0.2)
                 if stopped:
                     break
 
@@ -714,7 +911,7 @@ class TTSPlayer:
         if len(item) < 3 or not item[2].voice:
             return False
         info = item[2]
-        if not info.voice.startswith(self.language):
+        if self.engine.voice_language(info.voice) != self.language:
             return False
         return info.voice != self.voice or info.speed != self.speed
 
@@ -736,7 +933,11 @@ class TTSPlayer:
         first, info = session.playing, session.playing_info
         if first is None:
             return 0, None
-        if info is not None and info.word_count:
+        if info is not None and not (info.word_count or info.first_word):
+            # A streamed piece that said no word yet: the sentence is read again
+            return first, None
+        # A streamed piece may say no word, then its sentence goes on at its first
+        if info is not None:
             end = info.first_word + info.word_count
             words = len(spoken_text(session.sentences[first]).split())
             if end < words:
@@ -772,7 +973,7 @@ class TTSPlayer:
             clear_queue(session.audio_queue)
 
         def restart() -> None:
-            # Two generations never share the pipeline
+            # Two generations never share the engine
             if old_thread is not None:
                 old_thread.join()
             if session.stop_event.is_set() or gen_stop.is_set():
@@ -784,7 +985,8 @@ class TTSPlayer:
                 session.result,
                 first,
                 generation,
-                resume if resume and resume != (0, 0) else None,
+                # From the first word, the sentence is read again from its start
+                resume if resume and resume[1] > 0 else None,
             )
 
         thread = session.gen_thread = threading.Thread(target=restart, daemon=True)

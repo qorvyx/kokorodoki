@@ -2,6 +2,8 @@ import sys
 import threading
 import types
 
+import pytest
+
 import kokorodoki.ocr as ocr_mod
 from kokorodoki.memory import (
     over_memory_limit,
@@ -244,3 +246,21 @@ def test_ocr_text_drops_a_small_unsure_mark_beside_words():
         (box(60, 810, 24), "16", 0.98),
     ]
     assert ocr_mod.ocr_text(results) == "self: Freida\nPage 16"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "CUDA out of memory. Tried to allocate 2.00 GiB",
+        "CUDA error: out of memory",
+        "CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`",
+        "cuDNN error: CUDNN_STATUS_ALLOC_FAILED",
+        "CUDA_ERROR_OUT_OF_MEMORY",
+    ],
+)
+def test_cuda_allocation_failures_count_as_out_of_memory(message):
+    assert ocr_mod.is_cuda_oom(RuntimeError(message))
+
+
+def test_other_cuda_errors_are_not_out_of_memory():
+    assert not ocr_mod.is_cuda_oom(RuntimeError("CUDA error: device-side assert"))
